@@ -1,4 +1,5 @@
 from bisect import bisect_left, bisect_right
+from itertools import chain
 from urllib.parse import parse_qs
 
 from exposure_totals import ExposureTotals
@@ -249,27 +250,19 @@ class Fleet:
         day, slots = body["day"], body["slots"]
         if day in self.plans:
             conflict("already_planned", "A plan already exists for this day.")
-        if saved_upgrades is None:
-            deployments = {
-                identifier: {key: deployment[key] for key in ("criticality", "windows", "packages")}
-                for identifier, deployment in self.deployments.items()
-            }
+        if saved_upgrades is not None:
+            upgrades = saved_upgrades
+        elif slots:
+            # The service holds its lock while the planner reads fleet state.
             releases = {package: list(versions.values()) for package, versions in self.releases.items()}
-            advisories = {
-                identifier: {key: value for key, value in advisory.items() if key != "advisory_id"}
-                for identifier, advisory in self.advisories.items()
-            }
-            exposures = [
-                exposure
-                for open_exposures in self.exposures.values()
-                for exposure in open_exposures.values()
-            ]
+            exposures = list(chain.from_iterable(group.values() for group in self.exposures.values()))
             frozen = {identifier for identifier in self.freezes if self.is_frozen(identifier, day)}
             upgrades = make_plan(
-                day, slots, deployments, releases, advisories, exposures, yanked=self.yanked, frozen=frozen,
+                day, slots, self.deployments, releases, self.advisories, exposures,
+                yanked=self.yanked, frozen=frozen,
             )
         else:
-            upgrades = saved_upgrades
+            upgrades = []
         plan = {"day": day, "slots": slots, "upgrades": upgrades}
         self.plans[day] = plan
         return 201, {"plan": plan}
