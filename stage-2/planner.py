@@ -65,32 +65,40 @@ def _lowest_index(mask):
     return (mask & -mask).bit_length() - 1
 
 
-def _reference_choices(day, exposures, available, running, criticalities):
+def _reference_choices(day, deadlines, available, running, criticalities):
     """Find each installation's earliest exposure with a feasible closing target."""
-    best = {deployment: {} for deployment in running}
-    for exposure in exposures:
-        deployment = exposure["deployment_id"]
-        installed = running.get(deployment)
-        if not installed:
+    by_package = defaultdict(list)
+    for advisory, (package, safe, latest, severity) in available.items():
+        by_package[package].append((severity, advisory, safe, latest))
+    for options in by_package.values():
+        options.sort(reverse=True)
+
+    choices = []
+    for deployment, packages in running.items():
+        fix_by = deadlines[deployment]
+        if not fix_by:
             continue
-        advisory = exposure["advisory_id"]
-        options = available.get(advisory)
-        if options is None:
-            continue
-        package, safe, latest, severity = options
-        position = installed.get(package)
-        if position is None or position >= latest:
-            continue
-        weight = criticalities[deployment] * severity * (5 if day > exposure["fix_by"] else 1)
-        priority = (-weight, advisory)
-        previous = best[deployment].get(package)
-        if previous is None or priority < previous[:2]:
-            best[deployment][package] = (*priority, safe, position)
-    return sorted(
-        (weight, deployment, advisory, package, safe, position)
-        for deployment, options in best.items()
-        for package, (weight, advisory, safe, position) in options.items()
-    )
+        criticality = criticalities[deployment]
+        for package, position in packages.items():
+            best_weight = -1
+            best_id = ""
+            best_targets = 0
+            for severity, advisory, safe, latest in by_package[package]:
+                if 5 * severity < best_weight:
+                    break
+                deadline = fix_by.get(advisory)
+                if deadline is None or position >= latest:
+                    continue
+                weight = severity * (5 if day > deadline else 1)
+                if weight > best_weight or (weight == best_weight and advisory < best_id):
+                    best_weight = weight
+                    best_id = advisory
+                    best_targets = safe
+            if best_targets:
+                choices.append((-best_weight * criticality, deployment, best_id,
+                                package, best_targets, position))
+    choices.sort()
+    return choices
 
 
 def make_reference_plan(day, slots, deployments, releases, advisories, exposures, *,
@@ -125,11 +133,17 @@ def make_reference_plan(day, slots, deployments, releases, advisories, exposures
     }
     criticalities = {name: deployment["criticality"] for name, deployment in eligible.items()}
 
+    deadlines = {name: {} for name in running}
+    for exposure in exposures:
+        fix_by = deadlines.get(exposure["deployment_id"])
+        if fix_by is not None:
+            fix_by[exposure["advisory_id"]] = exposure["fix_by"]
+
     upgrades = []
     paid = defaultdict(int)
     spent = 0
     # Until the budget fills, the first viable row for an installation always fits.
-    choices = _reference_choices(day, exposures, available, running, criticalities)
+    choices = _reference_choices(day, deadlines, available, running, criticalities)
     for stop, (_, deployment, _, package, safe, position) in enumerate(choices):
         target = _lowest_index(safe & (-2 << position))
         if package[0] == "plain":
@@ -160,7 +174,7 @@ def make_reference_plan(day, slots, deployments, releases, advisories, exposures
             safe &= paid.get(package, 0)
             if safe:
                 shared[advisory] = (package, safe, safe.bit_length() - 1, weight)
-        reused.extend(_reference_choices(day, exposures, shared, retry, criticalities))
+        reused.extend(_reference_choices(day, deadlines, shared, retry, criticalities))
         reused.sort()
     upgrades.extend(
         _upgrade(deployment, package, books[package].texts[_lowest_index(safe & (-2 << position))])
