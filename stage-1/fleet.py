@@ -1,0 +1,318 @@
+from bisect import bisect_right
+from urllib.parse import parse_qs
+
+from exposure_totals import ExposureTotals
+from planner import make_plan
+from validation import ID, RequestError, require, version_tuple
+
+
+def missing(message):
+    raise RequestError(404, "not_found", message)
+
+
+def conflict(code, message):
+    raise RequestError(409, code, message)
+
+
+def fix_by(day, severity):
+    if severity >= 90:
+        return day + 7
+    if severity >= 70:
+        return day + 30
+    if severity >= 40:
+        return day + 90
+    return day + 180
+
+
+class Fleet:
+    def __init__(self, reset=None):
+        self.day = 0
+        self.callers = {}
+        self.tokens = {}
+        self.token_history = set()
+        self.deployments = {}
+        self.releases = {}
+        self.advisories = {}
+        self.advisories_by_package = {}
+        self.intervals = {}
+        self.affected_versions = {}
+        self.matching_by_version = {}
+        self.exposures = {}
+        self.totals = ExposureTotals()
+        self.plans = {}
+        self.completed = {}
+        self.summary_cache = None
+        if reset is not None:
+            for role in ("feed", "scanner", "ops"):
+                self.set_token((role, ""), reset[f"{role}_token"])
+            for team in reset["teams"]:
+                self.set_token(("team", team["team_id"]), team["token"])
+            for deployment in reset["deployments"]:
+                deployment_id = deployment["deployment_id"]
+                self.deployments[deployment_id] = {
+                    **deployment, "packages": {}, "last_scan_day": None,
+                }
+                self.exposures[deployment_id] = {}
+
+    def set_token(self, caller, token):
+        if caller in self.tokens:
+            del self.callers[self.tokens[caller]]
+        self.callers[token] = caller
+        self.tokens[caller] = token
+        self.token_history.add(token)
+
+    def authenticate(self, authorization):
+        scheme, separator, token = authorization.partition(" ")
+        if separator and scheme.lower() == "bearer":
+            caller = self.callers.get(token)
+            if caller is not None:
+                return caller
+        raise RequestError(401, "unauthenticated", "A current bearer token is required.")
+
+    def check_resource(self, resource, identifier, caller):
+        if resource == "deployment":
+            deployment = self.deployments.get(identifier)
+            if deployment is None or (caller[0] == "team" and deployment["team_id"] != caller[1]):
+                missing("Deployment not found.")
+        elif resource == "advisory" and identifier not in self.advisories:
+            missing("Advisory not found.")
+
+    def deployment_view(self, identifier):
+        deployment = self.deployments[identifier]
+        return {
+            **deployment,
+            "packages": [
+                {"package": package, "version": version}
+                for package, version in sorted(deployment["packages"].items())
+            ],
+        }
+
+    def affected(self, advisory_id, version):
+        versions = self.affected_versions[advisory_id]
+        if version not in versions:
+            key = version_tuple(version)
+            versions[version] = any(
+                (lower is None or lower <= key) and (upper is None or key < upper)
+                for lower, upper in self.intervals[advisory_id]
+            )
+        return versions[version]
+
+    def matching_advisories(self, package, version):
+        if version is None or package not in self.advisories_by_package:
+            return frozenset()
+        versions = self.matching_by_version.setdefault(package, {})
+        if version not in versions:
+            versions[version] = frozenset(
+                identifier for identifier in self.advisories_by_package[package]
+                if self.affected(identifier, version)
+            )
+        return versions[version]
+
+    def open_exposure(self, deployment_id, advisory_id, package, version, day):
+        exposure = {
+            "deployment_id": deployment_id,
+            "advisory_id": advisory_id,
+            "package": package,
+            "version": version,
+            "opened_day": day,
+            "fix_by": fix_by(day, self.advisories[advisory_id]["severity"]),
+        }
+        self.exposures[deployment_id][advisory_id] = exposure
+        self.totals.update(exposure, self.day, 1, self.deployments[deployment_id]["criticality"])
+
+    def release(self, body):
+        versions = self.releases.setdefault(body["package"], {})
+        version = body["version"]
+        if version in versions:
+            conflict("already_released", "This version is already released.")
+        versions[version] = body["day"]
+        return 201, {"release": body}
+
+    def publish(self, body):
+        advisory_id, package, day = body["advisory_id"], body["package"], body["day"]
+        if advisory_id in self.advisories:
+            conflict("already_exists", "This advisory already exists.")
+        advisory = {key: value for key, value in body.items() if key != "day"}
+        advisory.update(published_day=day, exploited_day=None)
+        self.advisories[advisory_id] = advisory
+        self.advisories_by_package.setdefault(package, []).append(advisory_id)
+        self.matching_by_version.pop(package, None)
+        self.intervals[advisory_id] = tuple(
+            (version_tuple(interval["introduced"]) if interval["introduced"] is not None else None,
+             version_tuple(interval["fixed"]) if interval["fixed"] is not None else None)
+            for interval in advisory["ranges"]
+        )
+        self.affected_versions[advisory_id] = {}
+        for deployment_id, deployment in self.deployments.items():
+            version = deployment["packages"].get(package)
+            if version is not None and self.affected(advisory_id, version):
+                self.open_exposure(deployment_id, advisory_id, package, version, day)
+        return 201, {"advisory": advisory}
+
+    def mark_exploited(self, identifier, day):
+        advisory = self.advisories[identifier]
+        if advisory["exploited_day"] is not None:
+            conflict("already_exploited", "This advisory is already flagged.")
+        advisory["exploited_day"] = day
+        return 200, {"advisory": advisory}
+
+    def scan(self, identifier, body):
+        packages = {entry["package"]: entry["version"] for entry in body["packages"]}
+        if any(version not in self.releases.get(package, ()) for package, version in packages.items()):
+            conflict("unknown_release", "Every scanned version must be released.")
+        deployment = self.deployments[identifier]
+        previous = deployment["packages"]
+        exposures = self.exposures[identifier]
+        for package in previous.keys() | packages.keys():
+            version = packages.get(package)
+            old_version = previous.get(package)
+            if version != old_version:
+                before = self.matching_advisories(package, old_version)
+                after = self.matching_advisories(package, version)
+                for advisory_id in before - after:
+                    exposure = exposures.pop(advisory_id)
+                    self.totals.update(exposure, self.day, -1, -deployment["criticality"])
+                for advisory_id in before & after:
+                    exposures[advisory_id]["version"] = version
+                for advisory_id in after - before:
+                    self.open_exposure(identifier, advisory_id, package, version, body["day"])
+        deployment.update(packages=packages, last_scan_day=body["day"])
+        return 200, {"deployment": self.deployment_view(identifier)}
+
+    def change(self, identifier, body):
+        deployment = self.deployments[identifier]
+        delta = body.get("criticality", deployment["criticality"]) - deployment["criticality"]
+        if delta:
+            for exposure in self.exposures[identifier].values():
+                self.totals.update(exposure, self.day, 0, delta)
+        for field in ("criticality", "windows"):
+            if field in body:
+                deployment[field] = body[field]
+        return 200, {"deployment": self.deployment_view(identifier)}
+
+    def rotate(self, body):
+        if "team_id" in body:
+            field = "team_id"
+            caller = ("team", body[field])
+            if caller not in self.tokens:
+                missing("Team not found.")
+        else:
+            field = "role"
+            caller = (body[field], "")
+        token = body["token"]
+        if token in self.token_history:
+            conflict("token_taken", "This token has already been held.")
+        self.set_token(caller, token)
+        return 200, {"token": {field: body[field], "day": body["day"]}}
+
+    def plan(self, body, saved_upgrades=None):
+        day, slots = body["day"], body["slots"]
+        if day in self.plans:
+            conflict("already_planned", "A plan already exists for this day.")
+        if saved_upgrades is None:
+            deployments = {
+                identifier: {key: deployment[key] for key in ("criticality", "windows", "packages")}
+                for identifier, deployment in self.deployments.items()
+            }
+            releases = {package: list(versions) for package, versions in self.releases.items()}
+            advisories = {
+                identifier: {key: value for key, value in advisory.items() if key != "advisory_id"}
+                for identifier, advisory in self.advisories.items()
+            }
+            exposures = [
+                exposure
+                for open_exposures in self.exposures.values()
+                for exposure in open_exposures.values()
+            ]
+            upgrades = make_plan(day, slots, deployments, releases, advisories, exposures)
+        else:
+            upgrades = saved_upgrades
+        plan = {"day": day, "slots": slots, "upgrades": upgrades}
+        self.plans[day] = plan
+        return 201, {"plan": plan}
+
+    def write(self, operation, identifier, body, saved_upgrades=None):
+        day = body["day"]
+        if day < self.day:
+            conflict("stale_time", "The day precedes the highest accepted day.")
+        if operation == "release":
+            result = self.release(body)
+        elif operation == "advisory":
+            result = self.publish(body)
+        elif operation == "exploit_flag":
+            result = self.mark_exploited(identifier, day)
+        elif operation == "scan":
+            result = self.scan(identifier, body)
+        elif operation == "change":
+            result = self.change(identifier, body)
+        elif operation == "token":
+            result = self.rotate(body)
+        elif operation == "plan":
+            result = self.plan(body, saved_upgrades)
+        else:
+            raise ValueError(f"Unknown operation: {operation}")
+        self.day = day
+        self.totals.advance(day)
+        self.summary_cache = None
+        return result
+
+    def list_exposures(self, query, caller):
+        params = parse_qs(query, keep_blank_values=True)
+        require(len(params.get("deployment_id", [])) <= 1, "Provide at most one deployment_id.")
+
+        deployment_id = params.get("deployment_id", [None])[0]
+        if deployment_id is not None:
+            self.check_resource("deployment", deployment_id, caller)
+            identifiers = [deployment_id]
+        else:
+            identifiers = sorted(
+                identifier for identifier, deployment in self.deployments.items()
+                if caller[0] == "ops" or deployment["team_id"] == caller[1]
+            )
+
+        for name in ("limit", "after"):
+            require(len(params.get(name, [])) <= 1, f"Provide at most one {name}.")
+        limit_text = params.get("limit", ["100"])[0]
+        require(limit_text.isascii() and limit_text.isdecimal(), "Invalid exposure page limit.")
+        limit = int(limit_text)
+        require(1 <= limit <= 500, "Exposure page limit must be from 1 to 500.")
+        cursor = params.get("after", [None])[0]
+        after_deployment, after_advisory = "", ""
+        if cursor is not None:
+            parts = cursor.split("/")
+            require(len(parts) == 2 and all(ID.fullmatch(part) for part in parts), "Invalid exposure cursor.")
+            after_deployment, after_advisory = parts
+
+        page = []
+        for identifier in identifiers:
+            if identifier < after_deployment:
+                continue
+            exposures = self.exposures[identifier]
+            advisory_ids = sorted(exposures)
+            start = bisect_right(advisory_ids, after_advisory) if identifier == after_deployment else 0
+            for advisory_id in advisory_ids[start:]:
+                if len(page) == limit:
+                    return {"exposures": page, "has_more": True}
+                exposure = exposures[advisory_id]
+                page.append({
+                    **exposure,
+                    "exploited": self.advisories[advisory_id]["exploited_day"] is not None,
+                    "overdue": self.day > exposure["fix_by"],
+                })
+        return {"exposures": page, "has_more": False}
+
+    def summary(self):
+        if self.summary_cache is None:
+            self.summary_cache = self.totals.summary(self.day, self.advisories)
+        return self.summary_cache
+
+    def read(self, operation, identifier, query, caller):
+        if operation == "get_deployment":
+            return {"deployment": self.deployment_view(identifier)}
+        if operation == "get_advisory":
+            return {"advisory": self.advisories[identifier].copy()}
+        if operation == "exposures":
+            return self.list_exposures(query, caller)
+        if operation == "summary":
+            return self.summary()
+        raise ValueError(f"Unknown operation: {operation}")
