@@ -200,6 +200,10 @@ class DependencyPlannerTest(unittest.TestCase):
         for planner in (make_reference_plan, make_plan):
             upgrades = planner(0, slots, deployments, releases, advisories, exposures,
                                requirements=requirements, yanked=yanked)
+            deadlines = {name: {package[1]: 7 for package in deployment["packages"]}
+                         for name, deployment in deployments.items()}
+            self.assertEqual(upgrades, planner(0, slots, deployments, releases, advisories, deadlines,
+                                                requirements=requirements, yanked=yanked))
             chosen = {name: {} for name in deployments}
             for upgrade in upgrades:
                 name, package, target = upgrade["deployment_id"], package_of(upgrade), upgrade["version"]

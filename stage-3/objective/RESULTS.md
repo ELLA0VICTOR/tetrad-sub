@@ -54,6 +54,18 @@ The selectable starting policy is provided for comparison. In a separate run wit
 the client sharing server CPUs, its slowest response exceeded one second in both
 full-volume stress cases. The one-second HTTP result above is for the default planner.
 
+## Planner latency follow-up
+
+The planner now indexes requirements of installed versions by their target package
+and reuses admissible single-target masks while their inputs hold. Both policies
+also accept a compact snapshot of open advisory IDs and fix-by days. In the
+examiner's volume fixture, these changes preserved the ordered plans across seeds
+3303, 5423, and 7307. Maximum in-process timings from three runs per seed were
+523.61 to 233.16 ms, 557.63 to 224.12 ms, and 464.43 to 257.04 ms, respectively.
+Every day also produced an identical plan and loss on development seeds 29 and
+101 across the three supplied profiles. The baseline was commit
+`5239773ab4b2ca94caeed0dfdc2eb8d44f8c0ad4`.
+
 ## Reproduce
 
 From the result repository, with the challenge checkout's virtual environment active,
@@ -69,4 +81,6 @@ python stage-3/objective/evaluate.py --size dev --profile standard --profile sha
 python stage-3/objective/evaluate.py --profile standard --profile shared --profile staggered --jobs 3 1459 2161
 python stage-3/objective/evaluate.py --size full --profile shared 439
 python stage-3/objective/measure_http.py --waves 4
+python stage-3/objective/evaluate.py --size dev --profile standard --profile shared --profile staggered --jobs 2 --parity-revision 5239773ab4b2ca94caeed0dfdc2eb8d44f8c0ad4 29 101
+PYTHONPATH="$PYTHONPATH:$PWD/examiner/s3" python stage-3/objective/compare_volume.py 5239773ab4b2ca94caeed0dfdc2eb8d44f8c0ad4 3303 5423 7307 --runs 3
 ```

@@ -2,8 +2,10 @@
 
 import argparse
 from concurrent.futures import ProcessPoolExecutor
+from pathlib import Path
+from subprocess import check_output
 from time import perf_counter
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 from planner import make_plan, make_reference_plan
 from versions import parse
@@ -13,11 +15,12 @@ from world_3 import ECOSYSTEMS, PROFILES, World, bundle_releases, fix_by, larges
 class PlannerWorld(World):
     """Use the supplied simulator's event, plan validation and loss logic without HTTP."""
 
-    def __init__(self, quarter, planner):
+    def __init__(self, quarter, planner, compare_planner=None):
         self.requirements = {}
         self.latencies = []
         super().__init__(quarter, SimpleNamespace(reset=lambda _body: None))
         self.planner = planner
+        self.compare_planner = compare_planner
 
     def publish(self, events):
         for row in events["releases"]:
@@ -70,6 +73,11 @@ class PlannerWorld(World):
         upgrades = self.planner(self.day, body["slots"], deployments, releases, advisories,
                                 exposures, yanked=yanked, frozen=frozen, requirements=self.requirements)
         self.latencies.append((perf_counter() - started) * 1000)
+        if self.compare_planner is not None:
+            previous = self.compare_planner(self.day, body["slots"], deployments, releases,
+                                            advisories, exposures, yanked=yanked, frozen=frozen,
+                                            requirements=self.requirements)
+            assert upgrades == previous, f"plan differs from the prior revision on day {self.day}"
         return {"plan": {**body, "upgrades": upgrades}}
 
     @staticmethod
@@ -80,8 +88,16 @@ class PlannerWorld(World):
         """Reported exposure state comes from the simulator itself in offline mode."""
 
 
+def load_baseline(revision):
+    root = Path(__file__).resolve().parents[2]
+    code = check_output(["git", "-C", str(root), "show", f"{revision}:stage-3/planner.py"])
+    module = ModuleType("baseline_planner")
+    exec(compile(code, f"{revision}:stage-3/planner.py", "exec"), module.__dict__)
+    return module.make_plan
+
+
 def measure(case):
-    seed, profile, size = case
+    seed, profile, size, parity_revision = case
     if size == "full":
         dimensions = largest(profile)
     elif size == "dev":
@@ -90,7 +106,8 @@ def measure(case):
         dimensions = {}
     quarter = make_quarter(seed, profile=profile, **dimensions)
     reference = PlannerWorld(quarter, make_reference_plan)
-    candidate = PlannerWorld(quarter, make_plan)
+    compare_planner = load_baseline(parity_revision) if parity_revision else None
+    candidate = PlannerWorld(quarter, make_plan, compare_planner)
     return seed, profile, reference.play().loss, candidate.play().loss, max(candidate.latencies)
 
 
@@ -206,16 +223,19 @@ def main():
     parser.add_argument("--size", choices=("dev", "regular", "full"), default="regular")
     parser.add_argument("--benchmark", type=int, metavar="RUNS")
     parser.add_argument("--example", action="store_true")
+    parser.add_argument("--parity-revision", help="Require identical daily plans to this Git revision")
     args = parser.parse_args()
     if args.seeds:
         print("seed     profile    reference    candidate  improvement   max plan ms", flush=True)
-        cases = [(seed, profile, args.size) for seed in args.seeds
+        cases = [(seed, profile, args.size, args.parity_revision) for seed in args.seeds
                  for profile in (args.profile or ["standard"])]
         with ProcessPoolExecutor(max_workers=args.jobs) as pool:
             for seed, profile, reference, candidate, latency in pool.map(measure, cases):
                 improvement = 100 * (reference - candidate) / reference if reference else 0
                 print(f"{seed:>4} {profile:>11} {reference:>12,} {candidate:>12,} "
                       f"{improvement:>10.2f}% {latency:>12.2f}", flush=True)
+        if args.parity_revision:
+            print(f"Every daily plan matched {args.parity_revision}", flush=True)
     if args.benchmark:
         benchmark(args.benchmark)
     if args.example:

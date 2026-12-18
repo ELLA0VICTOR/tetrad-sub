@@ -72,6 +72,17 @@ def _lowest_index(mask):
     return (mask & -mask).bit_length() - 1
 
 
+def _exposure_deadlines(exposures):
+    """Read logical exposure rows or the compact snapshot sent to a plan worker."""
+    if isinstance(exposures, dict):
+        for deployment, deadlines in exposures.items():
+            for advisory, deadline in deadlines.items():
+                yield deployment, advisory, deadline
+    else:
+        for row in exposures:
+            yield row["deployment_id"], row["advisory_id"], row["fix_by"]
+
+
 def _reference_choices(day, deadlines, available, running, criticalities):
     """Find each installation's earliest exposure with a feasible closing target."""
     by_package = defaultdict(list)
@@ -141,10 +152,10 @@ def _independent_reference_plan(day, slots, deployments, releases, advisories, e
     criticalities = {name: deployment["criticality"] for name, deployment in eligible.items()}
 
     deadlines = {name: {} for name in running}
-    for exposure in exposures:
-        fix_by = deadlines.get(exposure["deployment_id"])
+    for deployment, advisory, deadline in _exposure_deadlines(exposures):
+        fix_by = deadlines.get(deployment)
         if fix_by is not None:
-            fix_by[exposure["advisory_id"]] = exposure["fix_by"]
+            fix_by[advisory] = deadline
 
     upgrades = []
     paid = defaultdict(int)
@@ -351,28 +362,33 @@ class _Installation:
         self.newer = {package: context.books[package].available & (-2 << position)
                       for package, position in self.running.items()}
         self.current = self.running.copy()
+        self.versions = {package: 1 << position for package, position in self.running.items()}
         self.changed = {}
-        self.incoming = {
-            package: sorted(context.incoming[package].intersection(self.running))
-            for package in self.running if package in context.incoming
-        }
         self.single_masks = {}
         self.components = {}
+        self.active = defaultdict(dict)
+        self.has_requirements = {}
+        for package, position in self.running.items():
+            if package in context.needs_by_package:
+                self.has_requirements[package] = context.required_releases[package]
+                for required, wanted in context.needs_by_package[package][position]:
+                    self.active[required][package] = wanted
 
     def single_targets(self, package):
         cached = self.single_masks.get(package)
         if cached is not None:
             return cached
         targets = self.newer[package]
-        for holder in self.incoming.get(package, ()):
-            for required, wanted in self.context.needs(holder, self.current[holder]):
-                if required == package:
-                    targets &= wanted
-        if package in self.context.needs_by_package:
-            for position in _indices(targets):
-                for required, wanted in self.context.needs(package, position):
-                    running = self.current.get(required)
-                    if running is None or not wanted & (1 << running):
+        incoming = self.active.get(package)
+        if incoming:
+            for wanted in incoming.values():
+                targets &= wanted
+        constrained = targets & self.has_requirements.get(package, 0)
+        if constrained:
+            needs = self.context.needs_by_package[package]
+            for position in _indices(constrained):
+                for required, wanted in needs[position]:
+                    if not wanted & self.versions.get(required, 0):
                         targets ^= 1 << position
                         break
         self.single_masks[package] = targets
@@ -382,20 +398,49 @@ class _Installation:
         """Only edges incident to extra upgrades can break an already legal plan."""
         holders = set(extra)
         for package in extra:
-            holders.update(self.incoming.get(package, ()))
+            incoming = self.active.get(package)
+            if incoming:
+                holders.update(incoming)
         for holder in sorted(holders):
-            position = extra.get(holder, self.current[holder])
-            for required, wanted in self.context.needs(holder, position):
-                if holder in extra or required in extra:
-                    running = extra.get(required, self.current.get(required))
-                    if running is None or not wanted & (1 << running):
+            position = extra.get(holder)
+            if position is None:
+                # A holder outside the bundle matters only for its edges into it.
+                for required, wanted in self.context.needs_by_package[holder][self.current[holder]]:
+                    target = extra.get(required)
+                    if target is not None and not wanted & (1 << target):
                         return holder, required, wanted
+            else:
+                needs = self.context.needs_by_package.get(holder)
+                if needs is not None:
+                    for required, wanted in needs[position]:
+                        target = extra.get(required)
+                        running = self.versions.get(required, 0) if target is None else 1 << target
+                        if not wanted & running:
+                            return holder, required, wanted
         return None
 
+    def move(self, package, position):
+        old = self.current[package]
+        self.current[package] = position
+        self.versions[package] = 1 << position
+        self.changed[package] = position
+        cache = self.single_masks
+        holders = self.context.incoming.get(package)
+        if cache and holders:
+            for holder in cache.keys() & holders:
+                cache.pop(holder)
+        needs = self.context.needs_by_package.get(package)
+        if needs is not None:
+            for required, _ in needs[old]:
+                self.active[required].pop(package)
+                cache.pop(required, None)
+            for required, wanted in needs[position]:
+                self.active[required][package] = wanted
+                cache.pop(required, None)
+
     def component(self, package):
-        found = self.components.get(package)
-        if found is not None:
-            return found
+        if package in self.components:
+            return self.components[package]
         seen = {package}
         pending = [package]
         while pending:
@@ -403,6 +448,11 @@ class _Installation:
             for dep in neighbors.intersection(self.running).difference(seen):
                 seen.add(dep)
                 pending.append(dep)
+            # Large installation components are unlikely to share an identical
+            # version assignment. Solve them directly without a shared cache key.
+            if len(seen) > 8:
+                self.components.update(dict.fromkeys(seen))
+                return None
         found = tuple(sorted(seen))
         for dep in found:
             self.components[dep] = found
@@ -411,17 +461,19 @@ class _Installation:
     def smallest_set(self, package, targets, *, max_moves=None, max_states=None):
         """Find a minimum-cardinality legal extension that closes the exposure."""
         component = self.component(package)
-        if len(component) == 1:
+        if component is not None and len(component) == 1:
             return None
         budget = self.context.slots - self.context.spent
         cache = self.context.bundle_cache
-        signature = (
-            package, targets, budget, max_moves, max_states,
-            tuple((dep, self.running[dep], self.changed.get(dep), self.context.paid[dep])
-                  for dep in component),
-        )
-        if signature in cache:
-            return cache[signature]
+        signature = None
+        if component is not None:
+            signature = (
+                package, targets, budget, max_moves, max_states,
+                tuple((dep, self.running[dep], self.changed.get(dep), self.context.paid[dep])
+                      for dep in component),
+            )
+            if signature in cache:
+                return cache[signature]
         best = None
         visited = set()
         extra = {}
@@ -457,7 +509,7 @@ class _Installation:
             if best is not None and len(best) <= 2:
                 # The preceding singleton walk established that one move is impossible.
                 break
-        if len(cache) < 4096:
+        if signature is not None and len(cache) < 4096:
             cache[signature] = best
         return best
 
@@ -474,13 +526,15 @@ class _DependencyPlans:
         self.books = {package: _Releases(package, values, yanked)
                       for package, values in releases.items()}
         self.needs_by_package = {}
+        self.required_releases = {}
         self.incoming = defaultdict(set)
         self.neighbors = defaultdict(set)
         for holder, versions in requirements.items():
             book = self.books.get(holder)
             if book is None:
                 continue
-            compiled = {}
+            compiled = [()] * len(book.keys)
+            required_releases = 0
             for index, key in enumerate(book.keys):
                 needs = []
                 for dep, lower, upper in versions.get(key, ()):
@@ -497,8 +551,10 @@ class _DependencyPlans:
                     self.neighbors[dep].add(holder)
                 if needs:
                     compiled[index] = needs
-            if compiled:
+                    required_releases |= 1 << index
+            if required_releases:
                 self.needs_by_package[holder] = compiled
+                self.required_releases[holder] = required_releases
 
         eligible = _eligible(day, deployments, frozen)
         self.horizon = {
@@ -530,24 +586,18 @@ class _DependencyPlans:
 
     def ranked_exposures(self):
         self.rows = []
-        for exposure in self.exposures:
-            name = exposure["deployment_id"]
+        for name, advisory, deadline in _exposure_deadlines(self.exposures):
             install = self.installations.get(name)
             if install is None:
                 continue
-            advisory = exposure["advisory_id"]
             closer = self.safe.get(advisory)
             if closer is None:
                 continue
             package, targets, latest, weight = closer
             if package not in install.changed and install.running[package] < latest:
-                weight *= self.criticalities[name] * (5 if self.day > exposure["fix_by"] else 1)
+                weight *= self.criticalities[name] * (5 if self.day > deadline else 1)
                 self.rows.append((-weight, name, advisory, package, targets))
         self.rows.sort()
-
-    def needs(self, package, position):
-        table = self.needs_by_package.get(package)
-        return table.get(position, ()) if table is not None else ()
 
     def cost(self, package, position):
         return int(package[0] == "plain" or not self.paid[package] & (1 << position))
@@ -562,10 +612,7 @@ class _DependencyPlans:
             self.spent += self.cost(package, position)
             if package[0] != "plain":
                 self.paid[package] |= 1 << position
-            install.current[package] = position
-            install.changed[package] = position
-            for neighbor in self.neighbors.get(package, ()):
-                install.single_masks.pop(neighbor, None)
+            install.move(package, position)
             self.upgrades.append(_upgrade(install.name, package, self.books[package].texts[position]))
 
     def improve(self):
@@ -581,6 +628,8 @@ class _DependencyPlans:
             self.closing[package] = tree[count:]
         risks = {package: _risk_from_spans(self.day, len(self.books[package].keys), advisories)
                  for package, advisories in self.advisory_spans.items()}
+        risk_order = {package: sorted(range(len(costs) - 1), key=lambda p: (costs[p], -p))
+                      for package, costs in risks.items()}
 
         groups = defaultdict(dict)
         best_targets = {}
@@ -598,7 +647,7 @@ class _DependencyPlans:
                     key = package, single
                     target = best_targets.get(key)
                     if target is None:
-                        target = min(_indices(single), key=lambda position: (costs[position], -position))
+                        target = next(p for p in risk_order[package] if single & (1 << p))
                         best_targets[key] = target
                     gain = costs[running] - costs[target]
                     group = ((package, target),), name if package[0] == "plain" else ""
