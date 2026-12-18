@@ -66,6 +66,14 @@ Every day also produced an identical plan and loss on development seeds 29 and
 101 across the three supplied profiles. The baseline was commit
 `5239773ab4b2ca94caeed0dfdc2eb8d44f8c0ad4`.
 
+A second pass reuses release order and compiled ranges while their inputs match.
+It rechecks the selected release when a dependency changes, using the full target
+mask for choices that still need to select a release. Median CPU times on eight
+alternating calls for seeds 3303, 5423, and 7307 fell from 266 to 213 ms, 225 to
+179 ms, and 170 to 133 ms, respectively. All three volume plans and every daily
+plan for development seeds 29 and 101 matched revision
+`e5c5dfb3d3b007e1a3e0b52bb1239db07c2962ab`.
+
 ## Reproduce
 
 From the result repository, with the challenge checkout's virtual environment active,
@@ -83,4 +91,5 @@ python stage-3/objective/evaluate.py --size full --profile shared 439
 python stage-3/objective/measure_http.py --waves 4
 python stage-3/objective/evaluate.py --size dev --profile standard --profile shared --profile staggered --jobs 2 --parity-revision 5239773ab4b2ca94caeed0dfdc2eb8d44f8c0ad4 29 101
 PYTHONPATH="$PYTHONPATH:$PWD/examiner/s3" python stage-3/objective/compare_volume.py 5239773ab4b2ca94caeed0dfdc2eb8d44f8c0ad4 3303 5423 7307 --runs 3
+PYTHONPATH="$PYTHONPATH:$PWD/examiner/s3" python stage-3/objective/compare_volume.py e5c5dfb3d3b007e1a3e0b52bb1239db07c2962ab 3303 5423 7307 --runs 8 --cpu --baseline-compact
 ```

@@ -14,16 +14,22 @@ from versions import parse
 _version_key = lru_cache(maxsize=32768)(parse)
 
 
+@lru_cache(maxsize=512)
+def _release_order(ecosystem, values):
+    ordered = sorted((_version_key(ecosystem, value), value) for value in values)
+    keys = tuple(key for key, _ in ordered)
+    texts = tuple(text for _, text in ordered)
+    return keys, texts, {text: index for index, text in enumerate(texts)}
+
+
 class _Releases:
     """An ecosystem-ordered release index, with yanked targets masked out."""
 
     def __init__(self, package, values, yanked):
         self.ecosystem, name = package
-        ordered = sorted((_version_key(self.ecosystem, value), value) for value in values)
-        self.keys = [key for key, _ in ordered]
-        self.texts = [text for _, text in ordered]
-        self.positions = {text: index for index, text in enumerate(self.texts)}
-        self.available = (1 << len(ordered)) - 1
+        self.keys, self.texts, positions = _release_order(self.ecosystem, tuple(values))
+        self.positions = positions.copy()
+        self.available = (1 << len(self.keys)) - 1
         if yanked:
             for index, text in enumerate(self.texts):
                 if (self.ecosystem, name, text) in yanked:
@@ -379,6 +385,9 @@ class _Installation:
         if cached is not None:
             return cached
         targets = self.newer[package]
+        closing = self.context.closing.get(package)
+        if closing is not None:
+            targets &= closing[self.running[package]]
         incoming = self.active.get(package)
         if incoming:
             for wanted in incoming.values():
@@ -386,13 +395,29 @@ class _Installation:
         constrained = targets & self.has_requirements.get(package, 0)
         if constrained:
             needs = self.context.needs_by_package[package]
-            for position in _indices(constrained):
-                for required, wanted in needs[position]:
-                    if not wanted & self.versions.get(required, 0):
-                        targets ^= 1 << position
+            running = self.versions.get
+            while constrained:
+                bit = constrained & -constrained
+                constrained ^= bit
+                for required, wanted in needs[bit.bit_length() - 1]:
+                    if not wanted & running(required, 0):
+                        targets ^= bit
                         break
         self.single_masks[package] = targets
         return targets
+
+    def permits_single(self, package, position):
+        """Recheck a previously valid candidate after other packages have moved."""
+        bit = 1 << position
+        cached = self.single_masks.get(package)
+        if cached is not None:
+            return bool(cached & bit)
+        incoming = self.active.get(package)
+        if incoming and not all(wanted & bit for wanted in incoming.values()):
+            return False
+        needs = self.context.needs_by_package.get(package)
+        return needs is None or all(wanted & self.versions.get(required, 0)
+                                    for required, wanted in needs[position])
 
     def broken(self, extra):
         """Only edges incident to extra upgrades can break an already legal plan."""
@@ -444,7 +469,9 @@ class _Installation:
         seen = {package}
         pending = [package]
         while pending:
-            neighbors = self.context.neighbors[pending.pop()]
+            neighbors = self.context.neighbors.get(pending.pop())
+            if not neighbors:
+                continue
             for dep in neighbors.intersection(self.running).difference(seen):
                 seen.add(dep)
                 pending.append(dep)
@@ -514,6 +541,40 @@ class _Installation:
         return best
 
 
+@lru_cache(maxsize=4)
+def _requirement_index(ordered_releases, declared_requirements):
+    """Compile ranges against the releases' stable version indices."""
+    books = dict(ordered_releases)
+    needs_by_package = {}
+    required_releases = {}
+    incoming = defaultdict(set)
+    neighbors = defaultdict(set)
+    for holder, declarations in declared_requirements:
+        versions = books.get(holder)
+        if versions is None:
+            continue
+        declared = dict(declarations)
+        compiled = [()] * len(versions)
+        required = 0
+        for index, key in enumerate(versions):
+            needs = []
+            for dep, lower, upper in declared.get(key, ()):
+                targets = books.get(dep, ())
+                start = 0 if lower is None else bisect_left(targets, lower)
+                end = len(targets) if upper is None else bisect_left(targets, upper)
+                needs.append((dep, _span(start, end)))
+                incoming[dep].add(holder)
+                neighbors[holder].add(dep)
+                neighbors[dep].add(holder)
+            if needs:
+                compiled[index] = needs
+                required |= 1 << index
+        if required:
+            needs_by_package[holder] = compiled
+            required_releases[holder] = required
+    return needs_by_package, required_releases, incoming, neighbors
+
+
 class _DependencyPlans:
     def __init__(self, day, slots, deployments, releases, advisories, exposures,
                  yanked, frozen, requirements):
@@ -525,36 +586,11 @@ class _DependencyPlans:
         self.bundle_cache = {}
         self.books = {package: _Releases(package, values, yanked)
                       for package, values in releases.items()}
-        self.needs_by_package = {}
-        self.required_releases = {}
-        self.incoming = defaultdict(set)
-        self.neighbors = defaultdict(set)
-        for holder, versions in requirements.items():
-            book = self.books.get(holder)
-            if book is None:
-                continue
-            compiled = [()] * len(book.keys)
-            required_releases = 0
-            for index, key in enumerate(book.keys):
-                needs = []
-                for dep, lower, upper in versions.get(key, ()):
-                    target = self.books.get(dep)
-                    if target is None:
-                        wanted = 0
-                    else:
-                        start = 0 if lower is None else bisect_left(target.keys, lower)
-                        end = len(target.keys) if upper is None else bisect_left(target.keys, upper)
-                        wanted = _span(start, end)
-                    needs.append((dep, wanted))
-                    self.incoming[dep].add(holder)
-                    self.neighbors[holder].add(dep)
-                    self.neighbors[dep].add(holder)
-                if needs:
-                    compiled[index] = needs
-                    required_releases |= 1 << index
-            if required_releases:
-                self.needs_by_package[holder] = compiled
-                self.required_releases[holder] = required_releases
+        ordered_releases = tuple((package, book.keys) for package, book in self.books.items())
+        declared = tuple((package, tuple(versions.items())) for package, versions in requirements.items())
+        self.needs_by_package, self.required_releases, self.incoming, self.neighbors = _requirement_index(
+            ordered_releases, declared,
+        )
 
         eligible = _eligible(day, deployments, frozen)
         self.horizon = {
@@ -673,9 +709,7 @@ class _DependencyPlans:
                     continue
                 if len(group) == 1:
                     package, target = group[0]
-                    if self.spent + self.cost(package, target) <= self.slots and (
-                        install.single_targets(package) & (1 << target)
-                    ):
+                    if self.spent + self.cost(package, target) <= self.slots and install.permits_single(package, target):
                         self.add(install, {package: target})
                     continue
                 if any(package in install.changed and install.current[package] != target

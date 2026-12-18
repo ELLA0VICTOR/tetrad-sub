@@ -4,7 +4,8 @@ import argparse
 from contextlib import redirect_stdout
 from dataclasses import dataclass
 from io import StringIO
-from time import perf_counter
+from statistics import median
+from time import perf_counter, process_time
 from types import SimpleNamespace
 
 from evaluate import load_baseline
@@ -63,7 +64,10 @@ class VolumeInput:
                 args, kwargs = snapshot
                 # Later scans replace one deployment's packages. Keep this day's mapping.
                 dep = {name: row.copy() for name, row in args[2].items()}
-                self.cases[day] = ((day, slots, dep, *args[3:]), kwargs)
+                releases, advisories, exposures = args[3:]
+                if isinstance(exposures, dict):
+                    exposures = {name: deadlines.copy() for name, deadlines in exposures.items()}
+                self.cases[day] = ((day, slots, dep, releases, advisories, exposures), kwargs)
             status = 201
         elif path == "/_test/import":
             status = 204
@@ -85,21 +89,14 @@ def cases(seed):
     return capture.cases
 
 
-def timed(planner, args, kwargs, runs):
-    worst = 0
-    for _ in range(runs):
-        started = perf_counter()
-        upgrades = planner(*args, **kwargs)
-        worst = max(worst, (perf_counter() - started) * 1000)
-    return worst, upgrades
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("baseline")
     parser.add_argument("seeds", type=int, nargs="+")
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--all-days", action="store_true")
+    parser.add_argument("--cpu", action="store_true", help="Measure planner CPU time instead of elapsed time")
+    parser.add_argument("--baseline-compact", action="store_true", help="The baseline accepts deadline snapshots")
     options = parser.parse_args()
     baseline = load_baseline(options.baseline)
     for seed in options.seeds:
@@ -109,14 +106,22 @@ def main():
         for day in days:
             args, kwargs = snapshots[day]
             exposures = args[-1]
-            if isinstance(exposures, dict):
+            if isinstance(exposures, dict) and not options.baseline_compact:
                 exposures = [{"deployment_id": name, "advisory_id": advisory, "fix_by": deadline}
                              for name, deadlines in exposures.items() for advisory, deadline in deadlines.items()]
-            before, expected = timed(baseline, (*args[:-1], exposures), kwargs, options.runs)
-            after, result = timed(make_plan, args, kwargs, options.runs)
-            assert result == expected, (seed, day, len(result), len(expected))
-            print(f"day {day:3}: {before:7.2f} ms before, {after:7.2f} ms after, "
-                  f"{len(result)} identical upgrades", flush=True)
+            before, after = [], []
+            clock = process_time if options.cpu else perf_counter
+            baseline_args = (*args[:-1], exposures)
+            for _ in range(options.runs):
+                started = clock()
+                expected = baseline(*baseline_args, **kwargs)
+                before.append((clock() - started) * 1000)
+                started = clock()
+                result = make_plan(*args, **kwargs)
+                after.append((clock() - started) * 1000)
+                assert result == expected, (seed, day, len(result), len(expected))
+            print(f"day {day:3}: median {median(before):.2f} to {median(after):.2f} ms, "
+                  f"max {max(before):.2f} to {max(after):.2f} ms, {len(result)} identical upgrades", flush=True)
 
 
 if __name__ == "__main__":
