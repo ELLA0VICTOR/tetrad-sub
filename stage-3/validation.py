@@ -221,5 +221,5 @@ def read_json(raw):
         raise RequestError(422, "validation_failed", "Invalid JSON body.") from error
 
 
-def encode(value, *, sort_keys=True):
-    return json.dumps(value, ensure_ascii=True, sort_keys=sort_keys, separators=(",", ":")).encode("ascii")
+def encode(value):
+    return json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("ascii")

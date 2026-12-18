@@ -65,7 +65,7 @@ class Service:
         # Reads and validation errors can also depend on earlier writes, for example
         # authentication against a token that just rotated. Wait for that prefix too.
         self.journal.wait_until_durable(through)
-        return status, payload if isinstance(payload, bytes) else encode(payload, sort_keys=False)
+        return status, payload if isinstance(payload, bytes) else encode(payload)
 
     def fleet_request(self, method, path, query, raw, authorization, keys):
         fleet = self.journal.fleet
