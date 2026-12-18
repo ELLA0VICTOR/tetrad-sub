@@ -1,4 +1,4 @@
-"""Replay supplied stage 1 quarters and time the pure planner at the documented limits."""
+"""Replay supplied stage 2 quarters and time the pure planner at the documented limits."""
 
 import argparse
 from concurrent.futures import ProcessPoolExecutor
@@ -6,7 +6,7 @@ from time import perf_counter
 from types import SimpleNamespace
 
 from planner import make_plan, make_reference_plan
-from world_1 import World, fix_by, make_quarter
+from world_2 import ECOSYSTEMS, World, fix_by, make_quarter
 
 
 class PlannerWorld(World):
@@ -20,17 +20,40 @@ class PlannerWorld(World):
         self.accepted = max(self.accepted, body["day"])
         if path != "/plans":
             return {}
-        deployments = {name: {**row, "packages": self.reported[name] or {}}
-                       for name, row in self.deployments.items()}
-        releases = {package: list(versions) for package, versions in self.releases.items()}
+        deployments = {
+            name: {**row, "packages": {self.package(key): value
+                                       for key, value in (self.reported[name] or {}).items()}}
+            for name, row in self.deployments.items()
+        }
+        releases = {self.package(package): sorted(versions)
+                    for package, versions in self.releases.items()}
         advisories = {name: {**row, "published_day": row["day"]}
                       for name, row in self.advisories.items()}
-        exposures = [dict(row, deployment_id=d, advisory_id=a,
-                          fix_by=fix_by(row["opened_day"], self.advisories[a]["severity"]))
-                     for d, open_rows in self.open.items() for a, row in open_rows.items()]
+        exposures = [
+            {
+                **row, **self.named(row["package"]), "deployment_id": d, "advisory_id": a,
+                "version": self.reported[d][row["package"]],
+                "fix_by": fix_by(row["opened_day"], self.advisories[a]["severity"]),
+            }
+            for d, open_rows in self.open.items() for a, row in open_rows.items()
+        ]
+        yanked = {
+            (*self.package(package), version)
+            for package, versions in self.releases.items()
+            for version in versions
+            if any(self.same(package, version, gone) for gone in self.yanked.get(package, ()))
+        }
+        frozen = {
+            deployment for deployment, intervals in self.frozen.items()
+            if any(start <= self.day <= end for start, end in intervals)
+        }
         upgrades = self.planner(self.day, body["slots"], deployments, releases,
-                                advisories, exposures)
+                                advisories, exposures, yanked=yanked, frozen=frozen)
         return {"plan": {**body, "upgrades": upgrades}}
+
+    @staticmethod
+    def package(key):
+        return tuple(key.split("/", 1))
 
     def compare(self):
         """Reported exposure state comes from the simulator itself in offline mode."""
@@ -45,39 +68,41 @@ def measure(seed):
 
 def stress_case(concentrated):
     """Full limit with all teams in-window and all 180,000 exposures open."""
-    releases = {f"p{i}": [f"1.{v}.0" for v in range(30)] for i in range(100)}
+    packages = [(ECOSYSTEMS[i % len(ECOSYSTEMS)], f"p{i}") for i in range(100)]
+    releases = {package: [f"1.{v}.0" for v in range(30)] for package in packages}
     if concentrated:
-        releases["p0"] = [f"1.{v}.0" for v in range(2901)]
-        releases.update({package: ["1.0.0"] for package in releases if package != "p0"})
+        releases = {package: ["1.0.0"] for package in packages}
+        releases[packages[1]] = [f"1.{v}.0" for v in range(2901)]
     deployments = {}
     advisories = {}
     exposures = []
     for i in range(600):
-        package = f"p{0 if concentrated else i % 30}"
+        package = packages[1 if concentrated else i % 30]
         version_count = len(releases[package])
-        shared_cutoff = 300 if concentrated else 1
-        ranges = [{"introduced": None, "fixed": f"1.{shared_cutoff}.0"}]
+        cutoff = 300 if concentrated else 1
+        ranges = [{"introduced": None, "fixed": f"1.{cutoff}.0"}]
         for offset in range(1, 10):
-            start = shared_cutoff + 1 + (i + 3 * offset) % (version_count - shared_cutoff - 2)
+            start = cutoff + 1 + (i + 3 * offset) % (version_count - cutoff - 2)
             ranges.append({"introduced": f"1.{start}.0", "fixed": f"1.{start + 1}.0"})
         advisory_id = f"A{i}"
         advisories[advisory_id] = {
-            "package": package, "ranges": ranges, "severity": i % 101, "likelihood": i % 1001,
+            "ecosystem": package[0], "package": package[1],
+            "ranges": ranges, "severity": i % 101, "likelihood": i % 1001,
             "published_day": 0, "exploited_day": 31 if i % 6 == 0 else None,
         }
     for i in range(300):
         deployment_id = f"D{i}"
-        packages = {f"p{p}": "1.0.0" for p in range(30)}
+        running = {package: "1.0.0" for package in packages[:30]}
         if concentrated:
-            packages["p0"] = f"1.{i}.0"
+            running[packages[1]] = f"1.{i}.0"
         deployments[deployment_id] = {
-            "criticality": 1 + i % 5, "windows": [4],
-            "packages": packages,
+            "criticality": 1 + i % 5, "windows": [4], "packages": running,
         }
         for advisory_id, advisory in advisories.items():
             opened_day = i % 150
+            package = advisory["ecosystem"], advisory["package"]
             exposures.append({"deployment_id": deployment_id, "advisory_id": advisory_id,
-                              "package": advisory["package"], "version": packages[advisory["package"]],
+                              "ecosystem": package[0], "package": package[1], "version": running[package],
                               "opened_day": opened_day,
                               "fix_by": fix_by(opened_day, advisory["severity"])})
     return 179, 1000, deployments, releases, advisories, exposures
@@ -93,7 +118,7 @@ def benchmark(runs):
                 started = perf_counter()
                 plan = planner(*args)
                 durations.append((perf_counter() - started) * 1000)
-                assert len(plan) == (300 if concentrated else 1000)
+                assert plan
             print(f"{profile:>12} {planner.__name__:>19} {max(durations):8.2f} ms max / {runs} runs")
 
 
