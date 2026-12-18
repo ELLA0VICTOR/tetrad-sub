@@ -378,20 +378,19 @@ class Fleet:
         require(day >= self.history_floor, "as_of precedes the available history.")
         return day
 
-    def historic_exposures(self, identifier, packages, ecosystem, day):
-        history = self.exposure_history[identifier]
+    def historic_exposures(self, packages, ecosystem, day, matching):
         exposures = {}
         for package, version in packages.items():
             if ecosystem is not None and package[0] != ecosystem:
                 continue
-            for advisory_id in self.matching_advisories(package, version_key(package[0], version)):
-                transitions = history.get(advisory_id, ())
-                # Each list alternates opening and closing days, including same-day changes.
-                index = bisect_right(transitions, day)
-                if index % 2:
-                    exposures[advisory_id] = self.exposure_record(
-                        identifier, advisory_id, package, version, transitions[index - 1],
-                    )
+            key = version_key(package[0], version)
+            cache_key = package, key
+            if cache_key not in matching:
+                matching[cache_key] = [
+                    advisory_id for advisory_id in self.matching_advisories(package, key)
+                    if self.advisories[advisory_id]["published_day"] <= day
+                ]
+            exposures.update((advisory_id, (package, version)) for advisory_id in matching[cache_key])
         return exposures
 
     def list_exposures(self, query, caller):
@@ -427,13 +426,15 @@ class Fleet:
             after_deployment, after_advisory = parts
 
         day = self.as_of(params)
+        historic = day != self.day
+        matching = {}
         page = []
         for identifier in identifiers:
             if identifier < after_deployment:
                 continue
             packages = self.deployment_at(identifier, day)["packages"]
-            if day != self.day:
-                exposures = self.historic_exposures(identifier, packages, ecosystem, day)
+            if historic:
+                exposures = self.historic_exposures(packages, ecosystem, day, matching)
                 advisory_ids = sorted(exposures)
             else:
                 exposures = self.exposures[identifier]
@@ -448,7 +449,14 @@ class Fleet:
                     return {"exposures": page, "has_more": True}
                 if sources is None:
                     sources = self.dependency_sources(packages)
-                exposure = exposures[advisory_id]
+                if historic:
+                    package, version = exposures[advisory_id]
+                    transitions = self.exposure_history[identifier][advisory_id]
+                    # The package matches at this day, so the last transition is an opening.
+                    opened = transitions[bisect_right(transitions, day) - 1]
+                    exposure = self.exposure_record(identifier, advisory_id, package, version, opened)
+                else:
+                    exposure = exposures[advisory_id]
                 exploited_day = self.advisories[advisory_id]["exploited_day"]
                 page.append({
                     **exposure,
