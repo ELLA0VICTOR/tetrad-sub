@@ -1,5 +1,6 @@
-from concurrent.futures import ProcessPoolExecutor
-from contextlib import nullcontext
+from collections import deque
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from contextlib import contextmanager
 import logging
 from multiprocessing import get_context
 import os
@@ -18,12 +19,78 @@ LOGGER = logging.getLogger(__name__)
 DASHBOARD = Path(__file__).with_name("dashboard.html").read_bytes()
 
 
+class StateLock:
+    """Hand the lock to queued HTTP requests, favoring short write sections."""
+
+    WRITE_BURST = 8
+
+    def __init__(self):
+        self.guard = threading.Lock()
+        self.owner = None
+        self.owner_priority = False
+        self.write_streak = 0
+        self.queued = deque()
+        self.urgent = deque()
+
+    def acquire(self, *, priority=False):
+        thread = threading.get_ident()
+        with self.guard:
+            if self.owner is None:
+                self.owner = thread
+                self.owner_priority = priority
+                return
+            turn = threading.Event()
+            (self.urgent if priority else self.queued).append((thread, priority, turn))
+        turn.wait()
+
+    def release(self):
+        with self.guard:
+            if not self._is_owned():
+                raise RuntimeError("Cannot release the state lock from another thread")
+            prefer_write = self.urgent and (not self.queued or self.write_streak < self.WRITE_BURST)
+            queue = self.urgent if prefer_write else self.queued
+            if queue:
+                self.owner, self.owner_priority, turn = queue.popleft()
+                self.write_streak = self.write_streak + 1 if self.owner_priority else 0
+                turn.set()
+            else:
+                self.owner = None
+                self.write_streak = 0
+
+    def _is_owned(self):
+        # Used by Condition for wait and notification ownership checks.
+        return self.owner == threading.get_ident()
+
+    def _release_save(self):
+        priority = self.owner_priority
+        self.release()
+        return priority
+
+    def _acquire_restore(self, priority):
+        self.acquire(priority=priority)
+
+    def __enter__(self):
+        self.acquire()
+
+    def __exit__(self, *_):
+        self.release()
+
+    @contextmanager
+    def priority(self):
+        self.acquire(priority=True)
+        try:
+            yield
+        finally:
+            self.release()
+
+
 class Service:
     def __init__(self, state_path, planner=None):
         self.journal = Journal(state_path)
         self.planner = planner
-        self.lock = threading.Lock()
-        self.write_lock = threading.Lock()
+        self.lock = StateLock()
+        self.mutations_ready = threading.Condition(self.lock)
+        self.planning = False
         self.planning_day = None
 
     def handle(self, method, target, raw, authorization, keys):
@@ -47,24 +114,29 @@ class Service:
             return 200, export_document(*snapshot)
         if method == "POST" and path == "/_test/import":
             replacement = import_document(raw)
-            with self.write_lock, self.lock:
+            with self.mutations_ready:
+                self.mutations_ready.wait_for(lambda: not self.planning)
                 self.journal.replace(*replacement)
             return 204, b""
         if method == "POST" and path == "/_test/reset":
             body = read_json(raw)
-            with self.write_lock, self.lock:
+            with self.mutations_ready:
+                self.mutations_ready.wait_for(lambda: not self.planning)
                 self.journal.reset(body)
             return 204, b""
 
         request = method, path, query, raw, authorization, keys
-        result = None
-        if method == "POST" and path.startswith("/deployments/") and path.endswith("/scans"):
-            with self.lock:
-                if self.scan_commutes_with_plan(path):
+        access = self.lock.priority() if method == "POST" else self.lock
+        with access:
+            result = None
+            while method == "POST" and self.planning:
+                if (path.startswith("/deployments/") and path.endswith("/scans")
+                        and self.scan_commutes_with_plan(path)):
                     result = self.fleet_outcome(request, scan_through_day=self.planning_day)
-        if result is None:
-            write_guard = self.write_lock if method == "POST" else nullcontext()
-            with write_guard, self.lock:
+                    if result is not None:
+                        break
+                self.mutations_ready.wait()
+            if result is None:
                 result = self.fleet_outcome(request)
         status, payload, through = result
         # Reads and validation errors can also depend on earlier writes, for example
@@ -116,20 +188,28 @@ class Service:
         if scan_through_day is not None and body["day"] > scan_through_day:
             return None
 
-        upgrades = None
         if (route.operation == "plan" and body["slots"]
                 and body["day"] >= fleet.day and body["day"] not in fleet.plans):
             # Reads and scans of ineligible deployments may proceed. A scan
             # cannot advance the day or affect any input to the running plan.
+            self.planning = True
             if body["day"] == fleet.day:
                 self.planning_day = fleet.day
-            self.lock.release()
             try:
-                upgrades = fleet.choose_upgrades(body["day"], body["slots"], self.planner)
+                self.lock.release()
+                try:
+                    upgrades = fleet.choose_upgrades(body["day"], body["slots"], self.planner)
+                finally:
+                    self.lock.acquire(priority=True)
+                return self.complete_write(fleet, route, identifier, body, caller,
+                                           key, path, body_identity, upgrades)
             finally:
-                self.lock.acquire()
+                self.planning = False
                 self.planning_day = None
+                self.mutations_ready.notify_all()
+        return self.complete_write(fleet, route, identifier, body, caller, key, path, body_identity)
 
+    def complete_write(self, fleet, route, identifier, body, caller, key, path, body_identity, upgrades=None):
         status, payload = apply_write(fleet, route, identifier, body, caller, upgrades)
         response = encode(payload)
         self.journal.append([*caller, key, path, body, status, response.decode("ascii")])
@@ -143,6 +223,15 @@ class Server(ThreadingHTTPServer):
     def __init__(self, address, service):
         self.service = service
         super().__init__(address, Handler)
+        self.connections = ThreadPoolExecutor(max_workers=50, thread_name_prefix="http")
+
+    def process_request(self, request, client_address):
+        self.connections.submit(self.process_request_thread, request, client_address)
+
+    def server_close(self):
+        super().server_close()
+        if hasattr(self, "connections"):
+            self.connections.shutdown()
 
     def get_request(self):
         connection, address = super().get_request()
@@ -153,6 +242,13 @@ class Server(ThreadingHTTPServer):
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+
+    def parse_request(self):
+        valid = super().parse_request()
+        # Return the worker to the pool after one request, including clients
+        # that would otherwise keep an idle connection open.
+        self.close_connection = True
+        return valid
 
     def read_chunks(self):
         chunks = []
@@ -236,6 +332,7 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     sys.set_int_max_str_digits(0)
+    sys.setswitchinterval(0.001)
     state_path = os.environ.get("EXPOSURE_STATE_PATH", "/data/exposure.sqlite3")
     port = int(os.environ.get("PORT", "8080"))
     # Give the planner its own interpreter so CPU-heavy plans and HTTP reads
@@ -243,4 +340,5 @@ if __name__ == "__main__":
     with ProcessPoolExecutor(max_workers=1, mp_context=get_context("spawn"),
                              initializer=sys.set_int_max_str_digits, initargs=(0,)) as planner:
         planner.submit(os.getpid).result()
-        Server(("", port), Service(state_path, planner)).serve_forever()
+        with Server(("", port), Service(state_path, planner)) as server:
+            server.serve_forever()
