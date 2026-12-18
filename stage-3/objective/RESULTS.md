@@ -74,6 +74,14 @@ alternating calls for seeds 3303, 5423, and 7307 fell from 266 to 213 ms, 225 to
 plan for development seeds 29 and 101 matched revision
 `e5c5dfb3d3b007e1a3e0b52bb1239db07c2962ab`.
 
+The next pass validates potential singles in risk order and stops at the first legal
+target. Median CPU times for the same seeds changed from 200 to 188 ms, 162 to 158 ms,
+and 173 to 149 ms in eight alternating calls against
+`c87a67889f0e3d22ee744fff3d1279ebd4f60eb1`. All ordered volume and development plans
+matched that revision. In the examiner's seed 3303 mixed-volume probe, the plan
+took 585 ms end to end. The worker submission through result took 312 ms, including
+258 ms in the worker. The run exceeded the examiner's 500 ms acceptance threshold.
+
 ## Reproduce
 
 From the result repository, with the challenge checkout's virtual environment active,
@@ -92,4 +100,5 @@ python stage-3/objective/measure_http.py --waves 4
 python stage-3/objective/evaluate.py --size dev --profile standard --profile shared --profile staggered --jobs 2 --parity-revision 5239773ab4b2ca94caeed0dfdc2eb8d44f8c0ad4 29 101
 PYTHONPATH="$PYTHONPATH:$PWD/examiner/s3" python stage-3/objective/compare_volume.py 5239773ab4b2ca94caeed0dfdc2eb8d44f8c0ad4 3303 5423 7307 --runs 3
 PYTHONPATH="$PYTHONPATH:$PWD/examiner/s3" python stage-3/objective/compare_volume.py e5c5dfb3d3b007e1a3e0b52bb1239db07c2962ab 3303 5423 7307 --runs 8 --cpu --baseline-compact
+PYTHONPATH="$PYTHONPATH:$PWD/examiner/s3" python stage-3/objective/compare_volume.py c87a67889f0e3d22ee744fff3d1279ebd4f60eb1 3303 5423 7307 --runs 8 --cpu --baseline-compact
 ```

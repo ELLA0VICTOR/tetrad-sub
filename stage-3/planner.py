@@ -419,6 +419,24 @@ class _Installation:
         return needs is None or all(wanted & self.versions.get(required, 0)
                                     for required, wanted in needs[position])
 
+    def best_single(self, package, targets, ranked):
+        """Find the first safe choice in risk order without building the full target mask."""
+        incoming = self.active.get(package)
+        if incoming:
+            for wanted in incoming.values():
+                targets &= wanted
+        if targets:
+            needs = self.context.needs_by_package.get(package)
+            running = self.versions.get
+            for position, bit in ranked:
+                if targets & bit and (needs is None or all(wanted & running(dep, 0)
+                                                           for dep, wanted in needs[position])):
+                    return position
+        # The proposal walk supplies every closing target. Its failure remains
+        # valid until a neighboring package changes, as with an ordinary mask.
+        self.single_masks[package] = 0
+        return None
+
     def broken(self, extra):
         """Only edges incident to extra upgrades can break an already legal plan."""
         holders = set(extra)
@@ -664,11 +682,11 @@ class _DependencyPlans:
             self.closing[package] = tree[count:]
         risks = {package: _risk_from_spans(self.day, len(self.books[package].keys), advisories)
                  for package, advisories in self.advisory_spans.items()}
-        risk_order = {package: sorted(range(len(costs) - 1), key=lambda p: (costs[p], -p))
+        risk_order = {package: [(p, 1 << p) for p in sorted(range(len(costs) - 1),
+                                                           key=lambda p: (costs[p], -p))]
                       for package, costs in risks.items()}
 
         groups = defaultdict(dict)
-        best_targets = {}
         for name, install in self.installations.items():
             for package, running in install.running.items():
                 options = self.closing.get(package)
@@ -678,13 +696,8 @@ class _DependencyPlans:
                 if not targets:
                     continue
                 costs = risks[package]
-                single = targets & install.single_targets(package)
-                if single:
-                    key = package, single
-                    target = best_targets.get(key)
-                    if target is None:
-                        target = next(p for p in risk_order[package] if single & (1 << p))
-                        best_targets[key] = target
+                target = install.best_single(package, targets, risk_order[package])
+                if target is not None:
                     gain = costs[running] - costs[target]
                     group = ((package, target),), name if package[0] == "plain" else ""
                 elif costs[running] > 0:
