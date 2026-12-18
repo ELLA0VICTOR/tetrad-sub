@@ -24,6 +24,7 @@ class Service:
         self.planner = planner
         self.lock = threading.Lock()
         self.write_lock = threading.Lock()
+        self.planning_day = None
 
     def handle(self, method, target, raw, authorization, keys):
         try:
@@ -55,19 +56,43 @@ class Service:
                 self.journal.reset(body)
             return 204, b""
 
-        write_guard = self.write_lock if method == "POST" else nullcontext()
-        with write_guard, self.lock:
-            try:
-                status, payload = self.fleet_request(method, path, query, raw, authorization, keys)
-            except RequestError as error:
-                status, payload = error.response()
-            through = self.journal.enqueued
+        request = method, path, query, raw, authorization, keys
+        result = None
+        if method == "POST" and path.startswith("/deployments/") and path.endswith("/scans"):
+            with self.lock:
+                if self.scan_commutes_with_plan(path):
+                    result = self.fleet_outcome(request, scan_through_day=self.planning_day)
+        if result is None:
+            write_guard = self.write_lock if method == "POST" else nullcontext()
+            with write_guard, self.lock:
+                result = self.fleet_outcome(request)
+        status, payload, through = result
         # Reads and validation errors can also depend on earlier writes, for example
         # authentication against a token that just rotated. Wait for that prefix too.
         self.journal.wait_until_durable(through)
         return status, payload if isinstance(payload, bytes) else encode(payload)
 
-    def fleet_request(self, method, path, query, raw, authorization, keys):
+    def scan_commutes_with_plan(self, path):
+        day = self.planning_day
+        if day is None:
+            return False
+        identifier = path.removeprefix("/deployments/").removesuffix("/scans")
+        fleet = self.journal.fleet
+        deployment = fleet.deployments.get(identifier)
+        return deployment is not None and (
+            day % 7 not in deployment["windows"] or fleet.is_frozen(identifier, day)
+        )
+
+    def fleet_outcome(self, request, scan_through_day=None):
+        try:
+            answer = self.fleet_request(*request, scan_through_day=scan_through_day)
+        except RequestError as error:
+            answer = error.response()
+        if answer is None:
+            return None
+        return *answer, self.journal.enqueued
+
+    def fleet_request(self, method, path, query, raw, authorization, keys, *, scan_through_day=None):
         fleet = self.journal.fleet
         caller = fleet.authenticate(authorization)
         route, identifier = resolve(method, path)
@@ -88,17 +113,22 @@ class Service:
             if (path, body_identity) != (old_path, old_body):
                 raise RequestError(409, "idempotency_key_reuse", "This key belongs to a different request.")
             return status, response
+        if scan_through_day is not None and body["day"] > scan_through_day:
+            return None
 
         upgrades = None
         if (route.operation == "plan" and body["slots"]
                 and body["day"] >= fleet.day and body["day"] not in fleet.plans):
-            # The write lock keeps planner inputs stable. Reads can proceed on
-            # the current state while the plan is being computed.
+            # Reads and scans of ineligible deployments may proceed. A scan
+            # cannot advance the day or affect any input to the running plan.
+            if body["day"] == fleet.day:
+                self.planning_day = fleet.day
             self.lock.release()
             try:
                 upgrades = fleet.choose_upgrades(body["day"], body["slots"], self.planner)
             finally:
                 self.lock.acquire()
+                self.planning_day = None
 
         status, payload = apply_write(fleet, route, identifier, body, caller, upgrades)
         response = encode(payload)
