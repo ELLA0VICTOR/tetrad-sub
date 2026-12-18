@@ -1,0 +1,10 @@
+Examiner run on f5d7cc86234ee4779927e1d35e2c6d3cafc12a98 (fresh clone checks/exam-f5d7-20261218T171459), 2026-12-18, host load ~8
+planner_fuzz (rules 3/4, determinism, brute force): 5000/5000 seeds 990001..995000; 5000/5000 seeds 123457..128456
+objective unittest: 3 tests OK
+offline loss, default profile (examiner seeds), world_1 plan validation active:
+ 1009 ref 78,229,667 cand 42,756,588 45.34% | 4242 81,839,257 / 48,146,967 41.17% | 77777 85,578,573 / 38,666,008 54.82%
+ 31337 107,704,862 / 48,550,367 54.92% | 2026 68,805,986 / 30,034,873 56.35% | 913 64,786,783 / 32,211,958 50.28%
+ objective seed 531 reproduced: 74,186,539 / 37,148,770 49.93%
+offline loss, largest profile (300 dep, 20 teams, 100 pkgs, 600 adv, 180 days):
+ 8191 262,823,186 / 93,665,065 64.36% | 24680 285,324,344 / 112,570,324 60.55% | 55001 268,266,305 / 100,642,737 62.48% | 70707 275,254,364 / 122,739,586 55.41%
+pure planner benchmark at full volume (180k open exposures, 1000 slots), 20 runs: make_plan max 78.89 ms spread, 103.87 ms concentrated
