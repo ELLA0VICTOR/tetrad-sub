@@ -2,10 +2,15 @@
 
 from bisect import bisect_left
 from collections import defaultdict
+from functools import lru_cache
 from itertools import accumulate
 from os import getenv
 
 from versions import parse
+
+
+# Release, range and scan spellings are reused across plans. Only immutable keys are cached.
+_version_key = lru_cache(maxsize=32768)(parse)
 
 
 class _Releases:
@@ -13,19 +18,20 @@ class _Releases:
 
     def __init__(self, package, values, yanked):
         self.ecosystem, name = package
-        ordered = sorted((parse(self.ecosystem, value), value) for value in values)
+        ordered = sorted((_version_key(self.ecosystem, value), value) for value in values)
         self.keys = [key for key, _ in ordered]
         self.texts = [text for _, text in ordered]
         self.positions = {text: index for index, text in enumerate(self.texts)}
         self.available = (1 << len(ordered)) - 1
-        for index, text in enumerate(self.texts):
-            if (self.ecosystem, name, text) in yanked:
-                self.available ^= 1 << index
+        if yanked:
+            for index, text in enumerate(self.texts):
+                if (self.ecosystem, name, text) in yanked:
+                    self.available ^= 1 << index
 
     def position(self, text):
         index = self.positions.get(text)
         if index is None:
-            index = bisect_left(self.keys, parse(self.ecosystem, text))
+            index = bisect_left(self.keys, _version_key(self.ecosystem, text))
             self.positions[text] = index
         return index
 
@@ -212,18 +218,20 @@ class _PackageRisk:
                 cost_changes[start] += cost
                 cost_changes[end] -= cost
 
-        self.costs = list(accumulate(cost_changes))
+        costs = list(accumulate(cost_changes))
         # Bit order is risk order, with newer versions first among equal risks.
-        ranked = sorted(range(count), key=lambda i: (self.costs[i], -i))
+        ranked = sorted(range(count), key=lambda i: (costs[i], -i))
         rank_bits = [0] * count
         for rank, index in enumerate(ranked):
             rank_bits[index] = 1 << rank
         prefix = list(accumulate(rank_bits, int.__or__, initial=0))
         all_releases = prefix[-1]
-        available = 0
-        for index, bit in enumerate(rank_bits):
-            if book.available & (1 << index):
-                available |= bit
+        available = all_releases
+        if book.available != all_releases:
+            available = 0
+            for index, bit in enumerate(rank_bits):
+                if book.available & (1 << index):
+                    available |= bit
 
         # Each affected span contributes this advisory's safe versions to all of its
         # running versions. A segment tree applies those range updates in logarithmic time.
@@ -242,7 +250,11 @@ class _PackageRisk:
         self.targets = []
         for running in range(count):
             allowed = closers[count + running] & (all_releases ^ prefix[running + 1])
-            self.targets.append(ranked[_lowest_index(allowed)] if allowed else None)
+            if allowed:
+                target = ranked[_lowest_index(allowed)]
+                self.targets.append((book.texts[target], costs[running] - costs[target]))
+            else:
+                self.targets.append(None)
 
 
 def _add_closers(tree, start, end, safe):
@@ -267,36 +279,35 @@ def _make_risk_plan(day, slots, deployments, releases, advisories, exposures, ya
     by_package = defaultdict(list)
     for advisory in advisories.values():
         by_package[_package(advisory)].append(advisory)
-    books = {}
-    risk_by_package = {}
+    indexes = {}
     groups = defaultdict(list)
     for deployment_id, deployment in eligible.items():
         next_window = min((window - day) % 7 or 7 for window in deployment["windows"])
         for package, installed in deployment["packages"].items():
-            if package not in by_package:
+            index = indexes.get(package)
+            if index is None:
+                package_advisories = by_package.get(package)
+                if not package_advisories:
+                    continue
+                book = _Releases(package, releases[package], yanked)
+                index = indexes[package] = (book, _PackageRisk(day, book, package_advisories).targets)
+            book, targets = index
+            choice = targets[book.position(installed)]
+            if choice is None:
                 continue
-            if package not in books:
-                book = books[package] = _Releases(package, releases[package], yanked)
-                risk_by_package[package] = _PackageRisk(day, book, by_package[package])
-            book = books[package]
-            risk = risk_by_package[package]
-            running = book.position(installed)
-            target = risk.targets[running]
-            if target is None:
-                continue
-            gain = (risk.costs[running] - risk.costs[target]) * deployment["criticality"]
+            target, base_gain = choice
+            gain = base_gain * deployment["criticality"]
             # A longer wait until the next maintenance window makes this slot more valuable.
             if gain > 0:
                 gain *= 3 + next_window
-            target_text = book.texts[target]
-            slot = (package, target_text, deployment_id if package[0] == "plain" else "")
+            slot = (package, target, deployment_id if package[0] == "plain" else "")
             groups[slot].append((deployment_id, gain))
 
     # Each installation appears in one group. A selected non-plain slot can patch
     # every profitable installation in its group without consuming another slot.
     ranked = sorted(
         groups, key=lambda slot: (
-            -sum(max(0, gain) for _, gain in groups[slot]),
+            -sum(gain for _, gain in groups[slot] if gain > 0),
             -max(gain for _, gain in groups[slot]),
             slot,
         )
