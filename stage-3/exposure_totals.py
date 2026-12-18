@@ -3,8 +3,9 @@ from heapq import heappop, heappush
 
 def adjust(totals, advisory_id, count, criticality):
     old_count, old_criticality = totals.get(advisory_id, (0, 0))
-    if old_count + count:
-        totals[advisory_id] = old_count + count, old_criticality + criticality
+    new_count = old_count + count
+    if new_count:
+        totals[advisory_id] = new_count, old_criticality + criticality
     else:
         totals.pop(advisory_id, None)
 
@@ -16,16 +17,16 @@ class ExposureTotals:
         self.by_deadline = {}
         self.deadlines = []
 
-    def update(self, exposure, day, count, criticality):
-        advisory_id, deadline = exposure["advisory_id"], exposure["fix_by"]
+    def update(self, advisory_id, deadline, day, count, criticality):
         adjust(self.open, advisory_id, count, criticality)
         if deadline < day:
             adjust(self.overdue, advisory_id, count, criticality)
         else:
-            if deadline not in self.by_deadline:
-                self.by_deadline[deadline] = {}
+            totals = self.by_deadline.get(deadline)
+            if totals is None:
+                totals = self.by_deadline[deadline] = {}
                 heappush(self.deadlines, deadline)
-            adjust(self.by_deadline[deadline], advisory_id, count, criticality)
+            adjust(totals, advisory_id, count, criticality)
 
     def advance(self, day):
         while self.deadlines and self.deadlines[0] < day:

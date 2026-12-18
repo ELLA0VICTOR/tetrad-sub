@@ -1,6 +1,5 @@
 from bisect import bisect_left, bisect_right
 from collections import OrderedDict
-from itertools import chain
 from urllib.parse import parse_qs
 
 from exposure_totals import ExposureTotals
@@ -44,6 +43,8 @@ class Fleet:
         self.intervals = {}
         self.affected_versions = {}
         self.matching_by_version = {}
+        # Per deployment, map each open advisory to its deadline. Versions
+        # come from scans and opening days come from the transition lists.
         self.exposures = {}
         self.exposure_index = {}
         self.exposure_history = {}
@@ -140,31 +141,20 @@ class Fleet:
             )
         return matches
 
-    def open_exposures(self, deployment_id, advisory_ids, package, version, day):
+    def open_exposures(self, deployment_id, advisory_ids, package, day):
         exposures = self.exposures[deployment_id]
         history = self.exposure_history[deployment_id]
         criticality = self.deployments[deployment_id]["criticality"]
         self.exposure_index[deployment_id].setdefault(package[0], set()).update(advisory_ids)
         for advisory_id in advisory_ids:
-            exposure = self.exposure_record(deployment_id, advisory_id, package, version, day)
-            exposures[advisory_id] = exposure
+            deadline = fix_by(day, self.advisories[advisory_id]["severity"])
+            exposures[advisory_id] = deadline
             opens_and_closes = history.get(advisory_id)
             if opens_and_closes is None:
                 history[advisory_id] = [day]
             else:
                 opens_and_closes.append(day)
-            self.totals.update(exposure, self.day, 1, criticality)
-
-    def exposure_record(self, deployment_id, advisory_id, package, version, day):
-        return {
-            "deployment_id": deployment_id,
-            "advisory_id": advisory_id,
-            "ecosystem": package[0],
-            "package": package[1],
-            "version": version,
-            "opened_day": day,
-            "fix_by": fix_by(day, self.advisories[advisory_id]["severity"]),
-        }
+            self.totals.update(advisory_id, deadline, self.day, 1, criticality)
 
     def release(self, body):
         package = package_identity(body)
@@ -272,7 +262,7 @@ class Fleet:
         for deployment_id, deployment in self.deployments.items():
             version = deployment["packages"].get(package)
             if version is not None and self.affected(advisory_id, version_key(package[0], version)):
-                self.open_exposures(deployment_id, (advisory_id,), package, version, day)
+                self.open_exposures(deployment_id, (advisory_id,), package, day)
         return 201, {"advisory": advisory}
 
     def mark_exploited(self, identifier, day):
@@ -303,14 +293,12 @@ class Fleet:
                 if closed:
                     ecosystem_index[package[0]].difference_update(closed)
                     for advisory_id in closed:
-                        exposure = exposures.pop(advisory_id)
+                        deadline = exposures.pop(advisory_id)
                         history[advisory_id].append(day)
-                        self.totals.update(exposure, self.day, -1, -deployment["criticality"])
-                for advisory_id in before & after:
-                    exposures[advisory_id]["version"] = version
+                        self.totals.update(advisory_id, deadline, self.day, -1, -deployment["criticality"])
                 opened = after - before
                 if opened:
-                    self.open_exposures(identifier, opened, package, version, day)
+                    self.open_exposures(identifier, opened, package, day)
         deployment.update(packages=packages, last_scan_day=day)
         self.remember_deployment(identifier, day)
         return 200, {"deployment": self.deployment_view(identifier)}
@@ -319,8 +307,8 @@ class Fleet:
         deployment = self.deployments[identifier]
         delta = body.get("criticality", deployment["criticality"]) - deployment["criticality"]
         if delta:
-            for exposure in self.exposures[identifier].values():
-                self.totals.update(exposure, self.day, 0, delta)
+            for advisory_id, deadline in self.exposures[identifier].items():
+                self.totals.update(advisory_id, deadline, self.day, 0, delta)
         for field in ("criticality", "windows"):
             if field in body:
                 deployment[field] = body[field]
@@ -348,9 +336,10 @@ class Fleet:
             identifier: deployment for identifier, deployment in self.deployments.items()
             if identifier not in frozen and day % 7 in deployment["windows"]
         }
-        exposures = list(chain.from_iterable(
-            self.exposures[identifier].values() for identifier in deployments
-        ))
+        exposures = {
+            identifier: self.exposures[identifier].copy()
+            for identifier in deployments if self.exposures[identifier]
+        }
         if not exposures:
             return None
         releases = {package: list(versions.values()) for package, versions in self.releases.items()}
@@ -495,20 +484,30 @@ class Fleet:
                     return {"exposures": page, "has_more": True}
                 if sources is None:
                     sources = self.dependency_sources(packages)
+                advisory = self.advisories[advisory_id]
+                transitions = self.exposure_history[identifier][advisory_id]
                 if historic:
                     package, version = exposures[advisory_id]
-                    transitions = self.exposure_history[identifier][advisory_id]
                     # The package matches at this day, so the last transition is an opening.
                     opened = transitions[bisect_right(transitions, day) - 1]
-                    exposure = self.exposure_record(identifier, advisory_id, package, version, opened)
+                    deadline = fix_by(opened, advisory["severity"])
                 else:
-                    exposure = exposures[advisory_id]
-                exploited_day = self.advisories[advisory_id]["exploited_day"]
+                    package = package_identity(advisory)
+                    version = packages[package]
+                    opened = transitions[-1]
+                    deadline = exposures[advisory_id]
+                exploited_day = advisory["exploited_day"]
                 page.append({
-                    **exposure,
-                    "via": sources[package_identity(exposure)],
+                    "deployment_id": identifier,
+                    "advisory_id": advisory_id,
+                    "ecosystem": package[0],
+                    "package": package[1],
+                    "version": version,
+                    "opened_day": opened,
+                    "fix_by": deadline,
+                    "via": sources[package],
                     "exploited": exploited_day is not None and exploited_day <= day,
-                    "overdue": day > exposure["fix_by"],
+                    "overdue": day > deadline,
                 })
         return {"exposures": page, "has_more": False}
 
