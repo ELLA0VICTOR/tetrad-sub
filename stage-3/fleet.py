@@ -1,0 +1,364 @@
+from bisect import bisect_left, bisect_right
+from itertools import chain
+from urllib.parse import parse_qs
+
+from exposure_totals import ExposureTotals
+from planner import make_plan
+from validation import ID, RequestError, package_identity, require, validate_ecosystem, version_key
+
+
+def missing(message):
+    raise RequestError(404, "not_found", message)
+
+
+def conflict(code, message):
+    raise RequestError(409, code, message)
+
+
+def fix_by(day, severity):
+    if severity >= 90:
+        return day + 7
+    if severity >= 70:
+        return day + 30
+    if severity >= 40:
+        return day + 90
+    return day + 180
+
+
+class Fleet:
+    def __init__(self, reset=None):
+        self.day = 0
+        self.callers = {}
+        self.tokens = {}
+        self.token_history = set()
+        self.deployments = {}
+        self.releases = {}
+        self.yanked = set()
+        self.freezes = {}
+        self.advisories = {}
+        self.advisories_by_package = {}
+        self.intervals = {}
+        self.affected_versions = {}
+        self.matching_by_version = {}
+        self.exposures = {}
+        self.exposure_index = {}
+        self.totals = ExposureTotals()
+        self.plans = {}
+        self.completed = {}
+        self.summary_cache = None
+        if reset is not None:
+            for role in ("feed", "scanner", "ops"):
+                self.set_token((role, ""), reset[f"{role}_token"])
+            for team in reset["teams"]:
+                self.set_token(("team", team["team_id"]), team["token"])
+            for deployment in reset["deployments"]:
+                deployment_id = deployment["deployment_id"]
+                self.deployments[deployment_id] = {
+                    **deployment, "packages": {}, "last_scan_day": None,
+                }
+                self.exposures[deployment_id] = {}
+                self.exposure_index[deployment_id] = {}
+
+    def set_token(self, caller, token):
+        if caller in self.tokens:
+            del self.callers[self.tokens[caller]]
+        self.callers[token] = caller
+        self.tokens[caller] = token
+        self.token_history.add(token)
+
+    def authenticate(self, authorization):
+        scheme, separator, token = authorization.partition(" ")
+        if separator and scheme.lower() == "bearer":
+            caller = self.callers.get(token)
+            if caller is not None:
+                return caller
+        raise RequestError(401, "unauthenticated", "A current bearer token is required.")
+
+    def check_resource(self, resource, identifier, caller):
+        if resource == "deployment":
+            deployment = self.deployments.get(identifier)
+            if deployment is None or (caller[0] == "team" and deployment["team_id"] != caller[1]):
+                missing("Deployment not found.")
+        elif resource == "advisory" and identifier not in self.advisories:
+            missing("Advisory not found.")
+
+    def deployment_view(self, identifier):
+        deployment = self.deployments[identifier]
+        return {
+            **deployment,
+            "packages": [
+                {"ecosystem": ecosystem, "package": package, "version": version}
+                for (ecosystem, package), version in sorted(deployment["packages"].items())
+            ],
+        }
+
+    def affected(self, advisory_id, key):
+        versions = self.affected_versions[advisory_id]
+        if key not in versions:
+            versions[key] = any(
+                (lower is None or not key < lower) and (upper is None or key < upper)
+                for lower, upper in self.intervals[advisory_id]
+            )
+        return versions[key]
+
+    def matching_advisories(self, package, key):
+        if key is None or package not in self.advisories_by_package:
+            return frozenset()
+        versions = self.matching_by_version.setdefault(package, {})
+        if key not in versions:
+            versions[key] = frozenset(
+                identifier for identifier in self.advisories_by_package[package]
+                if self.affected(identifier, key)
+            )
+        return versions[key]
+
+    def open_exposure(self, deployment_id, advisory_id, package, version, day):
+        exposure = {
+            "deployment_id": deployment_id,
+            "advisory_id": advisory_id,
+            "ecosystem": package[0],
+            "package": package[1],
+            "version": version,
+            "opened_day": day,
+            "fix_by": fix_by(day, self.advisories[advisory_id]["severity"]),
+        }
+        self.exposures[deployment_id][advisory_id] = exposure
+        self.exposure_index[deployment_id].setdefault(package[0], set()).add(advisory_id)
+        self.totals.update(exposure, self.day, 1, self.deployments[deployment_id]["criticality"])
+
+    def release(self, body):
+        package = package_identity(body)
+        versions = self.releases.setdefault(package, {})
+        key = version_key(package[0], body["version"])
+        if key in versions:
+            conflict("already_released", "This version is already released.")
+        versions[key] = body["version"]
+        return 201, {"release": {**body, "ecosystem": package[0]}}
+
+    def yank(self, body):
+        ecosystem, package = package_identity(body)
+        key = version_key(ecosystem, body["version"])
+        released = self.releases.get((ecosystem, package), {}).get(key)
+        if released is None:
+            conflict("unknown_release", "This version has not been released.")
+        target = ecosystem, package, released
+        if target in self.yanked:
+            conflict("already_yanked", "This release is already yanked.")
+        self.yanked.add(target)
+        return 200, {"yank": {**body, "ecosystem": ecosystem, "version": released}}
+
+    def freeze(self, body, caller):
+        identifier = body["deployment_id"]
+        self.check_resource("deployment", identifier, caller)
+        intervals = self.freezes.setdefault(identifier, [])
+        start, end = body["from"], body["until"]
+        left = bisect_left(intervals, (start,))
+        if left and intervals[left - 1][1] + 1 >= start:
+            left -= 1
+            start = intervals[left][0]
+        right = left
+        while right < len(intervals) and intervals[right][0] <= end + 1:
+            end = max(end, intervals[right][1])
+            right += 1
+        intervals[left:right] = [(start, end)]
+        return 201, {"freeze": body}
+
+    def is_frozen(self, identifier, day):
+        intervals = self.freezes.get(identifier, ())
+        index = bisect_right(intervals, day, key=lambda interval: interval[0])
+        return index > 0 and day <= intervals[index - 1][1]
+
+    def publish(self, body):
+        advisory_id, package, day = body["advisory_id"], package_identity(body), body["day"]
+        if advisory_id in self.advisories:
+            conflict("already_exists", "This advisory already exists.")
+        advisory = {key: value for key, value in body.items() if key != "day"}
+        advisory.update(ecosystem=package[0], published_day=day, exploited_day=None)
+        self.advisories[advisory_id] = advisory
+        self.advisories_by_package.setdefault(package, []).append(advisory_id)
+        self.matching_by_version.pop(package, None)
+        self.intervals[advisory_id] = tuple(
+            (version_key(package[0], interval["introduced"]), version_key(package[0], interval["fixed"]))
+            for interval in advisory["ranges"]
+        )
+        self.affected_versions[advisory_id] = {}
+        for deployment_id, deployment in self.deployments.items():
+            version = deployment["packages"].get(package)
+            if version is not None and self.affected(advisory_id, version_key(package[0], version)):
+                self.open_exposure(deployment_id, advisory_id, package, version, day)
+        return 201, {"advisory": advisory}
+
+    def mark_exploited(self, identifier, day):
+        advisory = self.advisories[identifier]
+        if advisory["exploited_day"] is not None:
+            conflict("already_exploited", "This advisory is already flagged.")
+        advisory["exploited_day"] = day
+        return 200, {"advisory": advisory}
+
+    def scan(self, identifier, body):
+        packages = {package_identity(entry): entry["version"] for entry in body["packages"]}
+        keys = {package: version_key(package[0], version) for package, version in packages.items()}
+        if any(key not in self.releases.get(package, ()) for package, key in keys.items()):
+            conflict("unknown_release", "Every scanned version must be released.")
+        deployment = self.deployments[identifier]
+        previous = deployment["packages"]
+        exposures = self.exposures[identifier]
+        for package in previous.keys() | packages.keys():
+            version = packages.get(package)
+            old_version = previous.get(package)
+            if version != old_version:
+                before = self.matching_advisories(package, version_key(package[0], old_version))
+                after = self.matching_advisories(package, keys.get(package))
+                for advisory_id in before - after:
+                    exposure = exposures.pop(advisory_id)
+                    self.exposure_index[identifier][package[0]].remove(advisory_id)
+                    self.totals.update(exposure, self.day, -1, -deployment["criticality"])
+                for advisory_id in before & after:
+                    exposures[advisory_id]["version"] = version
+                for advisory_id in after - before:
+                    self.open_exposure(identifier, advisory_id, package, version, body["day"])
+        deployment.update(packages=packages, last_scan_day=body["day"])
+        return 200, {"deployment": self.deployment_view(identifier)}
+
+    def change(self, identifier, body):
+        deployment = self.deployments[identifier]
+        delta = body.get("criticality", deployment["criticality"]) - deployment["criticality"]
+        if delta:
+            for exposure in self.exposures[identifier].values():
+                self.totals.update(exposure, self.day, 0, delta)
+        for field in ("criticality", "windows"):
+            if field in body:
+                deployment[field] = body[field]
+        return 200, {"deployment": self.deployment_view(identifier)}
+
+    def rotate(self, body):
+        if "team_id" in body:
+            field = "team_id"
+            caller = ("team", body[field])
+            if caller not in self.tokens:
+                missing("Team not found.")
+        else:
+            field = "role"
+            caller = (body[field], "")
+        token = body["token"]
+        if token in self.token_history:
+            conflict("token_taken", "This token has already been held.")
+        self.set_token(caller, token)
+        return 200, {"token": {field: body[field], "day": body["day"]}}
+
+    def plan(self, body, saved_upgrades=None):
+        day, slots = body["day"], body["slots"]
+        if day in self.plans:
+            conflict("already_planned", "A plan already exists for this day.")
+        if saved_upgrades is not None:
+            upgrades = saved_upgrades
+        elif slots:
+            # The service holds its lock while the planner reads fleet state.
+            releases = {package: list(versions.values()) for package, versions in self.releases.items()}
+            exposures = list(chain.from_iterable(group.values() for group in self.exposures.values()))
+            frozen = {identifier for identifier in self.freezes if self.is_frozen(identifier, day)}
+            upgrades = make_plan(
+                day, slots, self.deployments, releases, self.advisories, exposures,
+                yanked=self.yanked, frozen=frozen,
+            )
+        else:
+            upgrades = []
+        plan = {"day": day, "slots": slots, "upgrades": upgrades}
+        self.plans[day] = plan
+        return 201, {"plan": plan}
+
+    def write(self, operation, identifier, body, caller, saved_upgrades=None):
+        day = body["day"]
+        if day < self.day:
+            conflict("stale_time", "The day precedes the highest accepted day.")
+        if operation == "release":
+            result = self.release(body)
+        elif operation == "yank":
+            result = self.yank(body)
+        elif operation == "freeze":
+            result = self.freeze(body, caller)
+        elif operation == "advisory":
+            result = self.publish(body)
+        elif operation == "exploit_flag":
+            result = self.mark_exploited(identifier, day)
+        elif operation == "scan":
+            result = self.scan(identifier, body)
+        elif operation == "change":
+            result = self.change(identifier, body)
+        elif operation == "token":
+            result = self.rotate(body)
+        elif operation == "plan":
+            result = self.plan(body, saved_upgrades)
+        else:
+            raise ValueError(f"Unknown operation: {operation}")
+        self.day = day
+        self.totals.advance(day)
+        self.summary_cache = None
+        return result
+
+    def list_exposures(self, query, caller):
+        params = parse_qs(query, keep_blank_values=True)
+        require(len(params.get("deployment_id", [])) <= 1, "Provide at most one deployment_id.")
+
+        deployment_id = params.get("deployment_id", [None])[0]
+        if deployment_id is not None:
+            self.check_resource("deployment", deployment_id, caller)
+            identifiers = [deployment_id]
+        else:
+            identifiers = sorted(
+                identifier for identifier, deployment in self.deployments.items()
+                if caller[0] == "ops" or deployment["team_id"] == caller[1]
+            )
+
+        for name in ("limit", "after", "ecosystem"):
+            require(len(params.get(name, [])) <= 1, f"Provide at most one {name}.")
+        ecosystem = params.get("ecosystem", [None])[0]
+        if ecosystem is not None:
+            validate_ecosystem(ecosystem)
+        limit_text = params.get("limit", ["100"])[0]
+        require(limit_text.isascii() and limit_text.isdecimal(), "Invalid exposure page limit.")
+        limit = int(limit_text)
+        require(1 <= limit <= 500, "Exposure page limit must be from 1 to 500.")
+        cursor = params.get("after", [None])[0]
+        after_deployment, after_advisory = "", ""
+        if cursor is not None:
+            parts = cursor.split("/")
+            require(len(parts) == 2 and all(ID.fullmatch(part) for part in parts), "Invalid exposure cursor.")
+            after_deployment, after_advisory = parts
+
+        page = []
+        for identifier in identifiers:
+            if identifier < after_deployment:
+                continue
+            exposures = self.exposures[identifier]
+            if ecosystem is None:
+                advisory_ids = sorted(exposures)
+            else:
+                advisory_ids = sorted(self.exposure_index[identifier].get(ecosystem, ()))
+            start = bisect_right(advisory_ids, after_advisory) if identifier == after_deployment else 0
+            for advisory_id in advisory_ids[start:]:
+                exposure = exposures[advisory_id]
+                if len(page) == limit:
+                    return {"exposures": page, "has_more": True}
+                page.append({
+                    **exposure,
+                    "exploited": self.advisories[advisory_id]["exploited_day"] is not None,
+                    "overdue": self.day > exposure["fix_by"],
+                })
+        return {"exposures": page, "has_more": False}
+
+    def summary(self):
+        if self.summary_cache is None:
+            self.summary_cache = self.totals.summary(self.day, self.advisories)
+        return self.summary_cache
+
+    def read(self, operation, identifier, query, caller):
+        if operation == "get_deployment":
+            return {"deployment": self.deployment_view(identifier)}
+        if operation == "get_advisory":
+            return {"advisory": self.advisories[identifier].copy()}
+        if operation == "exposures":
+            return self.list_exposures(query, caller)
+        if operation == "summary":
+            return self.summary()
+        raise ValueError(f"Unknown operation: {operation}")
