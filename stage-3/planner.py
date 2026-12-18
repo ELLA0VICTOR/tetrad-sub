@@ -3,6 +3,7 @@
 from bisect import bisect_left
 from collections import defaultdict
 from functools import lru_cache
+from heapq import heapify, heappop, heappush, merge
 from itertools import accumulate
 from os import getenv
 
@@ -107,8 +108,8 @@ def _reference_choices(day, deadlines, available, running, criticalities):
     return choices
 
 
-def make_reference_plan(day, slots, deployments, releases, advisories, exposures, *,
-                        yanked=(), frozen=()):
+def _independent_reference_plan(day, slots, deployments, releases, advisories, exposures, *,
+                                yanked=(), frozen=()):
     """The stage-2 starting policy, including the walk after all slots are in use."""
     if not slots or not exposures:
         return []
@@ -208,17 +209,7 @@ class _PackageRisk:
 
     def __init__(self, day, book, advisories):
         count = len(book.keys)
-        cost_changes = [0] * (count + 1)
-        all_spans = []
-        for advisory in advisories:
-            spans = book.spans(advisory)
-            all_spans.append(spans)
-            cost = _projected_weight(advisory, day)
-            for start, end in spans:
-                cost_changes[start] += cost
-                cost_changes[end] -= cost
-
-        costs = list(accumulate(cost_changes))
+        costs, all_spans = _version_risks(day, book, advisories)
         # Bit order is risk order, with newer versions first among equal risks.
         ranked = sorted(range(count), key=lambda i: (costs[i], -i))
         rank_bits = [0] * count
@@ -267,6 +258,21 @@ def _add_closers(tree, start, end, safe):
             tree[end] |= safe
         start //= 2
         end //= 2
+
+
+def _version_risks(day, book, advisories):
+    indexed = [(book.spans(advisory), advisory) for advisory in advisories]
+    return _risk_from_spans(day, len(book.keys), indexed), [spans for spans, _ in indexed]
+
+
+def _risk_from_spans(day, count, indexed):
+    cost_changes = [0] * (count + 1)
+    for spans, advisory in indexed:
+        cost = _projected_weight(advisory, day)
+        for start, end in spans:
+            cost_changes[start] += cost
+            cost_changes[end] -= cost
+    return list(accumulate(cost_changes))
 
 
 def _make_risk_plan(day, slots, deployments, releases, advisories, exposures, yanked, frozen):
@@ -325,9 +331,413 @@ def _make_risk_plan(day, slots, deployments, releases, advisories, exposures, ya
     return upgrades
 
 
-def make_plan(day, slots, deployments, releases, advisories, exposures, *, yanked=(), frozen=()):
-    """Select the improved policy by default, or the literal starting policy by configuration."""
+def _indices(mask):
+    while mask:
+        bit = mask & -mask
+        yield bit.bit_length() - 1
+        mask ^= bit
+
+
+def _span(start, end):
+    return (1 << end) - (1 << start)
+
+
+class _Installation:
+    def __init__(self, context, name, deployment):
+        self.context = context
+        self.name = name
+        self.running = {package: context.books[package].position(version)
+                        for package, version in deployment["packages"].items()}
+        self.newer = {package: context.books[package].available & (-2 << position)
+                      for package, position in self.running.items()}
+        self.current = self.running.copy()
+        self.changed = {}
+        self.incoming = {
+            package: sorted(context.incoming[package].intersection(self.running))
+            for package in self.running if package in context.incoming
+        }
+        self.single_masks = {}
+        self.components = {}
+
+    def single_targets(self, package):
+        cached = self.single_masks.get(package)
+        if cached is not None:
+            return cached
+        targets = self.newer[package]
+        for holder in self.incoming.get(package, ()):
+            for required, wanted in self.context.needs(holder, self.current[holder]):
+                if required == package:
+                    targets &= wanted
+        if package in self.context.needs_by_package:
+            for position in _indices(targets):
+                for required, wanted in self.context.needs(package, position):
+                    running = self.current.get(required)
+                    if running is None or not wanted & (1 << running):
+                        targets ^= 1 << position
+                        break
+        self.single_masks[package] = targets
+        return targets
+
+    def broken(self, extra):
+        """Only edges incident to extra upgrades can break an already legal plan."""
+        holders = set(extra)
+        for package in extra:
+            holders.update(self.incoming.get(package, ()))
+        for holder in sorted(holders):
+            position = extra.get(holder, self.current[holder])
+            for required, wanted in self.context.needs(holder, position):
+                if holder in extra or required in extra:
+                    running = extra.get(required, self.current.get(required))
+                    if running is None or not wanted & (1 << running):
+                        return holder, required, wanted
+        return None
+
+    def component(self, package):
+        found = self.components.get(package)
+        if found is not None:
+            return found
+        seen = {package}
+        pending = [package]
+        while pending:
+            neighbors = self.context.neighbors[pending.pop()]
+            for dep in neighbors.intersection(self.running).difference(seen):
+                seen.add(dep)
+                pending.append(dep)
+        found = tuple(sorted(seen))
+        for dep in found:
+            self.components[dep] = found
+        return found
+
+    def smallest_set(self, package, targets, *, max_moves=None, max_states=None):
+        """Find a minimum-cardinality legal extension that closes the exposure."""
+        component = self.component(package)
+        if len(component) == 1:
+            return None
+        budget = self.context.slots - self.context.spent
+        cache = self.context.bundle_cache
+        signature = (
+            package, targets, budget, max_moves, max_states,
+            tuple((dep, self.running[dep], self.changed.get(dep), self.context.paid[dep])
+                  for dep in component),
+        )
+        if signature in cache:
+            return cache[signature]
+        best = None
+        visited = set()
+        extra = {}
+
+        def search(package, position, remaining):
+            nonlocal best
+            extra[package] = position
+            key = frozenset(extra.items())
+            if key not in visited and (best is None or len(extra) < len(best)):
+                visited.add(key)
+                problem = self.broken(extra)
+                if problem is None:
+                    best = extra.copy()
+                elif max_moves is None or len(extra) < max_moves:
+                    holder, required, wanted = problem
+                    # Repair a broken edge by moving its target into range or
+                    # replacing the source release that declares the edge.
+                    for endpoint, allowed in ((required, wanted), (holder, -1)):
+                        if endpoint in self.current and endpoint not in extra and endpoint not in self.changed:
+                            options = self.context.affordable(endpoint, self.newer[endpoint], remaining)
+                            for target in _indices(options & allowed):
+                                if max_states is not None and len(visited) >= max_states:
+                                    break
+                                search(endpoint, target, remaining - self.context.cost(endpoint, target))
+                                if best is not None and len(best) <= len(extra) + 1:
+                                    break
+            del extra[package]
+
+        for position in _indices(self.context.affordable(package, targets, budget)):
+            if max_states is not None and len(visited) >= max_states:
+                break
+            search(package, position, budget - self.context.cost(package, position))
+            if best is not None and len(best) <= 2:
+                # The preceding singleton walk established that one move is impossible.
+                break
+        if len(cache) < 4096:
+            cache[signature] = best
+        return best
+
+
+class _DependencyPlans:
+    def __init__(self, day, slots, deployments, releases, advisories, exposures,
+                 yanked, frozen, requirements):
+        self.day = day
+        self.slots = slots
+        self.spent = 0
+        self.paid = defaultdict(int)
+        self.upgrades = []
+        self.bundle_cache = {}
+        self.books = {package: _Releases(package, values, yanked)
+                      for package, values in releases.items()}
+        self.needs_by_package = {}
+        self.incoming = defaultdict(set)
+        self.neighbors = defaultdict(set)
+        for holder, versions in requirements.items():
+            book = self.books.get(holder)
+            if book is None:
+                continue
+            compiled = {}
+            for index, key in enumerate(book.keys):
+                needs = []
+                for dep, lower, upper in versions.get(key, ()):
+                    target = self.books.get(dep)
+                    if target is None:
+                        wanted = 0
+                    else:
+                        start = 0 if lower is None else bisect_left(target.keys, lower)
+                        end = len(target.keys) if upper is None else bisect_left(target.keys, upper)
+                        wanted = _span(start, end)
+                    needs.append((dep, wanted))
+                    self.incoming[dep].add(holder)
+                    self.neighbors[holder].add(dep)
+                    self.neighbors[dep].add(holder)
+                if needs:
+                    compiled[index] = needs
+            if compiled:
+                self.needs_by_package[holder] = compiled
+
+        eligible = _eligible(day, deployments, frozen)
+        self.horizon = {
+            name: row["criticality"] * (3 + min((window - day) % 7 or 7 for window in row["windows"]))
+            for name, row in eligible.items()
+        }
+        self.installations = {name: _Installation(self, name, row) for name, row in eligible.items()}
+        self.criticalities = {name: row["criticality"] for name, row in eligible.items()}
+        self.exposures = exposures
+        self.safe = {}
+        self.spans = defaultdict(list)
+        self.advisory_spans = defaultdict(list)
+        self.closing = {}
+        for advisory, row in advisories.items():
+            package = _package(row)
+            book = self.books.get(package)
+            if book is None:
+                continue
+            targets = book.available
+            spans = book.spans(row)
+            self.advisory_spans[package].append((spans, row))
+            for start, end in spans:
+                targets &= ~_span(start, end)
+            if targets:
+                exploited = row["exploited_day"]
+                weight = row["severity"] * (10 if exploited is not None and exploited <= day else 1)
+                self.safe[advisory] = package, targets, targets.bit_length() - 1, weight
+                self.spans[package].append((spans, targets))
+
+    def ranked_exposures(self):
+        self.rows = []
+        for exposure in self.exposures:
+            name = exposure["deployment_id"]
+            install = self.installations.get(name)
+            if install is None:
+                continue
+            advisory = exposure["advisory_id"]
+            closer = self.safe.get(advisory)
+            if closer is None:
+                continue
+            package, targets, latest, weight = closer
+            if package not in install.changed and install.running[package] < latest:
+                weight *= self.criticalities[name] * (5 if self.day > exposure["fix_by"] else 1)
+                self.rows.append((-weight, name, advisory, package, targets))
+        self.rows.sort()
+
+    def needs(self, package, position):
+        table = self.needs_by_package.get(package)
+        return table.get(position, ()) if table is not None else ()
+
+    def cost(self, package, position):
+        return int(package[0] == "plain" or not self.paid[package] & (1 << position))
+
+    def affordable(self, package, targets, budget):
+        if budget:
+            return targets
+        return 0 if package[0] == "plain" else targets & self.paid[package]
+
+    def add(self, install, moves):
+        for package, position in moves.items():
+            self.spent += self.cost(package, position)
+            if package[0] != "plain":
+                self.paid[package] |= 1 << position
+            install.current[package] = position
+            install.changed[package] = position
+            for neighbor in self.neighbors.get(package, ()):
+                install.single_masks.pop(neighbor, None)
+            self.upgrades.append(_upgrade(install.name, package, self.books[package].texts[position]))
+
+    def improve(self):
+        """Prefer lower-risk targets and share their slots across eligible deployments."""
+        for package, advisories in self.spans.items():
+            count = len(self.books[package].keys)
+            tree = [0] * (2 * count)
+            for spans, targets in advisories:
+                for start, end in spans:
+                    _add_closers(tree, count + start, count + end, targets)
+            for index in range(2, 2 * count):
+                tree[index] |= tree[index // 2]
+            self.closing[package] = tree[count:]
+        risks = {package: _risk_from_spans(self.day, len(self.books[package].keys), advisories)
+                 for package, advisories in self.advisory_spans.items()}
+
+        groups = defaultdict(dict)
+        best_targets = {}
+        for name, install in self.installations.items():
+            for package, running in install.running.items():
+                options = self.closing.get(package)
+                if options is None:
+                    continue
+                targets = options[running] & install.newer[package]
+                if not targets:
+                    continue
+                costs = risks[package]
+                single = targets & install.single_targets(package)
+                if single:
+                    key = package, single
+                    target = best_targets.get(key)
+                    if target is None:
+                        target = min(_indices(single), key=lambda position: (costs[position], -position))
+                        best_targets[key] = target
+                    gain = costs[running] - costs[target]
+                    group = ((package, target),), name if package[0] == "plain" else ""
+                elif costs[running] > 0:
+                    moves = install.smallest_set(package, targets, max_moves=3, max_states=48)
+                    if not moves:
+                        continue
+                    gain = sum(risks[dep][install.running[dep]] - risks[dep][target]
+                               for dep, target in moves.items() if dep in risks)
+                    group = tuple(sorted(moves.items())), name if package[0] == "plain" else ""
+                else:
+                    continue
+                if gain > 0:
+                    groups[group][name] = package, gain * self.horizon[name]
+
+        ranking = sorted(groups, key=lambda group: (
+            -sum(gain for _, gain in groups[group].values()) / len(group[0]), group))
+        for key in ranking:
+            group, _ = key
+            for name, (exposed, _) in groups[key].items():
+                install = self.installations[name]
+                if exposed in install.changed:
+                    continue
+                if len(group) == 1:
+                    package, target = group[0]
+                    if self.spent + self.cost(package, target) <= self.slots and (
+                        install.single_targets(package) & (1 << target)
+                    ):
+                        self.add(install, {package: target})
+                    continue
+                if any(package in install.changed and install.current[package] != target
+                       for package, target in group):
+                    continue
+                extra = {package: target for package, target in group if package not in install.changed}
+                if self.spent + sum(self.cost(package, target) for package, target in extra.items()) <= self.slots \
+                        and install.broken(extra) is None:
+                    self.add(install, extra)
+
+    def finish(self, *, stop_when_full=False):
+        def full():
+            return stop_when_full and self.spent == self.slots
+
+        def walk(rows):
+            changed = set()
+            for _, name, _, package, targets in rows:
+                install = self.installations[name]
+                if package in install.changed:
+                    continue
+                possible = self.affordable(package, targets, self.slots - self.spent)
+                single = possible & install.single_targets(package)
+                if single:
+                    self.add(install, {package: _lowest_index(single)})
+                    changed.add(name)
+                    if full():
+                        break
+            return changed
+
+        if full():
+            return self.upgrades
+        if stop_when_full and not any(
+            package in self.closing and package not in install.changed
+            and self.closing[package][running] & install.newer[package]
+            for install in self.installations.values() for package, running in install.running.items()
+        ):
+            return self.upgrades
+        self.ranked_exposures()
+        by_install = defaultdict(lambda: defaultdict(list))
+        for row in self.rows:
+            by_install[row[1]][row[3]].append(row)
+
+        def pending(name):
+            return (rows for package, rows in by_install[name].items()
+                    if package not in self.installations[name].changed)
+
+        # If no package has a legal single target at the start of the walk,
+        # no row in that walk can change a deployment.
+        changed = walk(self.rows) if any(
+            self.installations[name].single_targets(package)
+            for name, packages in by_install.items() for package in packages
+        ) else set()
+        while changed and not full():
+            # Paying for a single elsewhere cannot make a previously unaffordable
+            # target affordable. Only a changed installation can enable new singles.
+            changed = walk(merge(*(rows for name in changed for rows in pending(name))))
+
+        generations = defaultdict(int)
+        queue = [(rows[0], 0, 0) for name in by_install for rows in pending(name)]
+        heapify(queue)
+        tried = defaultdict(set)
+        while queue and not full():
+            (_, name, _, package, targets), index, generation = heappop(queue)
+            install = self.installations[name]
+            if generation != generations[name] or package in install.changed:
+                continue
+            rows = by_install[name][package]
+            targets &= install.newer[package]
+            key = package, targets
+            if key not in tried[name] and self.affordable(package, targets, self.slots - self.spent):
+                tried[name].add(key)
+                bundle = install.smallest_set(package, targets)
+                if bundle:
+                    self.add(install, bundle)
+                    while not full() and walk(merge(*pending(name))):
+                        pass
+                    # Rule 4 candidates ruled out on other deployments stay ruled
+                    # out: adding upgrades can only increase the cost of their union.
+                    tried[name].clear()
+                    generations[name] += 1
+                    for options in pending(name):
+                        heappush(queue, (options[0], 0, generations[name]))
+                    continue
+            if index + 1 < len(rows):
+                heappush(queue, (rows[index + 1], index + 1, generation))
+        return self.upgrades
+
+
+def make_reference_plan(day, slots, deployments, releases, advisories, exposures, *,
+                        yanked=(), frozen=(), requirements=None):
+    """Walk the Stage 3 starting policy over singles and simultaneous upgrade sets."""
+    if not slots or not exposures:
+        return []
+    if not requirements:
+        return _independent_reference_plan(day, slots, deployments, releases, advisories, exposures,
+                                           yanked=yanked, frozen=frozen)
+    context = _DependencyPlans(day, slots, deployments, releases, advisories, exposures,
+                               yanked, frozen, requirements)
+    return context.finish()
+
+
+def make_plan(day, slots, deployments, releases, advisories, exposures, *,
+              yanked=(), frozen=(), requirements=None):
     if getenv("EXPOSURE_PLANNER") == "reference":
         return make_reference_plan(day, slots, deployments, releases, advisories, exposures,
-                                   yanked=yanked, frozen=frozen)
+                                   yanked=yanked, frozen=frozen, requirements=requirements)
+    if not slots or not exposures:
+        return []
+    if requirements:
+        context = _DependencyPlans(day, slots, deployments, releases, advisories, exposures,
+                                   yanked, frozen, requirements)
+        context.improve()
+        return context.finish(stop_when_full=True)
     return _make_risk_plan(day, slots, deployments, releases, advisories, exposures, yanked, frozen)

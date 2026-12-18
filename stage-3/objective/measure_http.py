@@ -1,4 +1,4 @@
-"""Measure full-volume stage-2 plans using 50 concurrent HTTP clients on two CPUs."""
+"""Measure full-volume stage 3 plans using 50 concurrent HTTP clients on two CPUs."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -14,7 +14,7 @@ from time import perf_counter, sleep
 
 import httpx
 
-from evaluate import stress_case
+from evaluate import stress_case, stress_pairs
 
 
 def free_port():
@@ -48,8 +48,22 @@ def populate(client, workers, concentrated):
 
         list(workers.map(send, zip(keys, rows)))
 
-    write((("/releases", {"ecosystem": ecosystem, "package": package, "version": version})
-           for (ecosystem, package), versions in releases.items() for version in versions), "feed")
+    bounds = {holder: (required[1], cutoff)
+              for holder, required, cutoff in stress_pairs(releases, concentrated)}
+
+    def released():
+        for key, versions in releases.items():
+            ecosystem, package = key
+            for index, version in enumerate(versions):
+                row = {"ecosystem": ecosystem, "package": package, "version": version}
+                if key in bounds:
+                    required, cutoff = bounds[key]
+                    row["requires"] = [{"package": required, "range": {
+                        "introduced": cutoff if index else None, "fixed": None if index else cutoff,
+                    }}]
+                yield "/releases", row
+
+    write(released(), "feed")
     write((("/advisories", {"advisory_id": identifier, **{
         k: v for k, v in advisory.items() if k not in ("published_day", "exploited_day")
     }}) for identifier, advisory in advisories.items()), "feed")
@@ -90,14 +104,19 @@ def wave(client, workers, day, retries):
 
 def measure(concentrated, waves, reference):
     root = Path(__file__).resolve().parents[1]
-    cpus = ",".join(map(str, sorted(os.sched_getaffinity(0))[-2:]))
-    with TemporaryDirectory(prefix="exposure-s2-http-") as storage:
+    affinity = os.sched_getaffinity(0)
+    server_cpus = sorted(affinity)[-2:]
+    cpus = ",".join(map(str, server_cpus))
+    with TemporaryDirectory(prefix="exposure-s3-http-") as storage:
         port = free_port()
         env = {**os.environ, "PORT": str(port), "EXPOSURE_STATE_PATH": f"{storage}/fleet.sqlite3",
                "EXPOSURE_PLANNER": "reference" if reference else "risk"}
         server = subprocess.Popen(["taskset", "-c", cpus, sys.executable, str(root / "server.py")],
                                   cwd=root, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
+            client_cpus = affinity.difference(server_cpus)
+            if client_cpus:
+                os.sched_setaffinity(0, client_cpus)
             with (httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=15, trust_env=False,
                                limits=httpx.Limits(max_connections=50, max_keepalive_connections=50)) as client,
                   ThreadPoolExecutor(max_workers=50) as workers):
@@ -120,6 +139,7 @@ def measure(concentrated, waves, reference):
                           f"max plan {slow_plan * 1000:.1f} ms, max request {slow_request * 1000:.1f} ms",
                           flush=True)
         finally:
+            os.sched_setaffinity(0, affinity)
             server.terminate()
             server.wait(timeout=10)
 

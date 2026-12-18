@@ -2,9 +2,12 @@
 
 import random
 import unittest
+from itertools import product
 
 from planner import make_plan, make_reference_plan
+from versions import parse
 from world_2 import fix_by, inside, order, weight
+from world_3 import holds
 
 
 VERSIONS = {
@@ -142,6 +145,87 @@ class PlannerTest(unittest.TestCase):
                     if len(paid) < slots:
                         self.assertEqual(done, possible.keys())
                     self.assertEqual(upgrades, plan(*args, **restrictions))
+
+
+class DependencyPlannerTest(unittest.TestCase):
+    def test_simultaneous_extensions_against_exhaustive_oracle(self):
+        for ecosystem in ("plain", "wren"):
+            for seed in range(100):
+                with self.subTest(ecosystem=ecosystem, seed=seed):
+                    self.check_scenario(ecosystem, seed)
+
+    def check_scenario(self, ecosystem, seed):
+        rng = random.Random(seed)
+        packages = [(ecosystem, name) for name in ("a", "b", "c", "not-installed")]
+        versions = ["1.0.0", "2.0.0", "3.0.0"]
+        releases = {package: versions for package in packages[:-1]}
+        deployments = {name: {"criticality": 1, "windows": [0],
+                              "packages": {package: rng.choice(versions[:2]) for package in releases}}
+                       for name in ("d1", "d2")}
+        edges = {}
+        requirements = {}
+        for source in releases:
+            for version in versions:
+                targets = rng.sample([p for p in packages if p != source], rng.randrange(3))
+                needs = []
+                for target in targets:
+                    low, high = sorted(rng.sample(range(-1, 4), 2))
+                    wanted = {"introduced": versions[low] if low >= 0 else None,
+                              "fixed": versions[high] if high < 3 else None}
+                    needs.append((target, wanted))
+                edges[source, version] = needs
+                requirements.setdefault(source, {})[parse(ecosystem, version)] = tuple(
+                    (target, *(parse(ecosystem, v) if v is not None else None for v in wanted.values()))
+                    for target, wanted in needs)
+        yanked = {(*package, version) for package in releases for version in versions
+                  if rng.randrange(7) == 0}
+        slots = rng.randint(1, 5)
+        advisories = {package[1]: {"ecosystem": ecosystem, "package": package[1], "severity": 90,
+                                 "likelihood": 0, "published_day": 0, "exploited_day": None,
+                                 "ranges": [{"introduced": None, "fixed": "3.0.0"}]}
+                      for package in releases}
+        exposures = [{"deployment_id": name, "advisory_id": package[1], "fix_by": 7}
+                     for name, deployment in deployments.items() for package in deployment["packages"]]
+
+        def valid(running, moves):
+            final = {**running, **moves}
+            return all(holds(ecosystem, final.get(target), wanted)
+                       for source, version in final.items() for target, wanted in edges[source, version]
+                       if source in moves or target in moves)
+
+        def cost(planned):
+            return {slot_of(name, package, target) for name, moves in planned.items()
+                    for package, target in moves.items()}
+
+        for planner in (make_reference_plan, make_plan):
+            upgrades = planner(0, slots, deployments, releases, advisories, exposures,
+                               requirements=requirements, yanked=yanked)
+            chosen = {name: {} for name in deployments}
+            for upgrade in upgrades:
+                name, package, target = upgrade["deployment_id"], package_of(upgrade), upgrade["version"]
+                self.assertNotIn(package, chosen[name])
+                self.assertIn(target, releases[package])
+                self.assertNotIn((*package, target), yanked)
+                self.assertGreater(order(ecosystem, target), order(ecosystem, deployments[name]["packages"][package]))
+                chosen[name][package] = target
+            paid = cost(chosen)
+            self.assertLessEqual(len(paid), slots)
+            for name, deployment in deployments.items():
+                running, moves = deployment["packages"], chosen[name]
+                self.assertTrue(valid(running, moves), upgrades)
+                if len(paid) == slots:
+                    continue
+                pending = sorted(set(running) - moves.keys())
+                options = [
+                    [None] + [v for v in releases[p] if order(ecosystem, v) > order(ecosystem, running[p])
+                              and (*p, v) not in yanked] for p in pending]
+                for combination in product(*options):
+                    if "3.0.0" not in combination:
+                        continue
+                    extra = {p: v for p, v in zip(pending, combination) if v is not None}
+                    extension = {**chosen, name: {**moves, **extra}}
+                    self.assertFalse(len(cost(extension)) <= slots and valid(running, extension[name]),
+                                     (planner.__name__, upgrades, name, extra))
 
 
 if __name__ == "__main__":

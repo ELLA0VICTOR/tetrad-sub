@@ -1,4 +1,4 @@
-"""Replay supplied stage 2 quarters and time the pure planner at the documented limits."""
+"""Replay supplied stage 3 quarters and time the pure planner at the documented limits."""
 
 import argparse
 from concurrent.futures import ProcessPoolExecutor
@@ -6,15 +6,34 @@ from time import perf_counter
 from types import SimpleNamespace
 
 from planner import make_plan, make_reference_plan
-from world_2 import ECOSYSTEMS, World, fix_by, make_quarter
+from versions import parse
+from world_3 import ECOSYSTEMS, PROFILES, World, bundle_releases, fix_by, largest, make_quarter
 
 
 class PlannerWorld(World):
     """Use the supplied simulator's event, plan validation and loss logic without HTTP."""
 
     def __init__(self, quarter, planner):
+        self.requirements = {}
+        self.latencies = []
         super().__init__(quarter, SimpleNamespace(reset=lambda _body: None))
         self.planner = planner
+
+    def publish(self, events):
+        for row in events["releases"]:
+            ecosystem, package = self.package(self.key_of(row))
+            if row.get("requires"):
+                self.requirements.setdefault((ecosystem, package), {})[parse(ecosystem, row["version"])] = tuple(
+                    ((ecosystem, req["package"]),
+                     None if req["range"]["introduced"] is None else parse(ecosystem, req["range"]["introduced"]),
+                     None if req["range"]["fixed"] is None else parse(ecosystem, req["range"]["fixed"]))
+                    for req in row["requires"]
+                )
+        super().publish(events)
+
+    def step(self):
+        # Only the live world state is needed for plan validation and the loss calculation.
+        return super(World, self).step()
 
     def send(self, path, _token, body, *_expected):
         self.accepted = max(self.accepted, body["day"])
@@ -47,8 +66,10 @@ class PlannerWorld(World):
             deployment for deployment, intervals in self.frozen.items()
             if any(start <= self.day <= end for start, end in intervals)
         }
-        upgrades = self.planner(self.day, body["slots"], deployments, releases,
-                                advisories, exposures, yanked=yanked, frozen=frozen)
+        started = perf_counter()
+        upgrades = self.planner(self.day, body["slots"], deployments, releases, advisories,
+                                exposures, yanked=yanked, frozen=frozen, requirements=self.requirements)
+        self.latencies.append((perf_counter() - started) * 1000)
         return {"plan": {**body, "upgrades": upgrades}}
 
     @staticmethod
@@ -59,11 +80,45 @@ class PlannerWorld(World):
         """Reported exposure state comes from the simulator itself in offline mode."""
 
 
-def measure(seed):
-    quarter = make_quarter(seed)
-    reference = PlannerWorld(quarter, make_reference_plan).play().loss
-    candidate = PlannerWorld(quarter, make_plan).play().loss
-    return seed, reference, candidate
+def measure(case):
+    seed, profile, size = case
+    if size == "full":
+        dimensions = largest(profile)
+    elif size == "dev":
+        dimensions = dict(deployments=40, teams=4, packages=28, advisories=100, days=45)
+    else:
+        dimensions = {}
+    quarter = make_quarter(seed, profile=profile, **dimensions)
+    reference = PlannerWorld(quarter, make_reference_plan)
+    candidate = PlannerWorld(quarter, make_plan)
+    return seed, profile, reference.play().loss, candidate.play().loss, max(candidate.latencies)
+
+
+def verify_example():
+    rows = bundle_releases(0, "libz", "api", "worker")
+    releases = {}
+    requirements = {}
+    for row in rows:
+        package = "wren", row["package"]
+        releases.setdefault(package, []).append(row["version"])
+        requirements.setdefault(package, {})[parse("wren", row["version"])] = tuple(
+            (("wren", requirement["package"]),
+             *(parse("wren", value) if value is not None else None
+               for value in (requirement["range"]["introduced"], requirement["range"]["fixed"])))
+            for requirement in row["requires"])
+    deployments = {"d1": {"windows": [0], "criticality": 3,
+                           "packages": {p: "1.0.0" for p in releases}}}
+    advisories = {"A1": {"ecosystem": "wren", "package": "libz", "severity": 90,
+                        "likelihood": 100, "published_day": 0, "exploited_day": None,
+                        "ranges": [{"introduced": None, "fixed": "1.1.0"}]}}
+    exposures = [{"deployment_id": "d1", "advisory_id": "A1", "fix_by": 7}]
+    for planner in (make_reference_plan, make_plan):
+        for slots in (2, 3):
+            result = planner(0, slots, deployments, releases, advisories, exposures,
+                             requirements=requirements)
+            expected = {} if slots == 2 else {"api": "2.0.0", "worker": "2.0.0", "libz": "1.1.0"}
+            assert {u["package"]: u["version"] for u in result} == expected, result
+            print(f"{planner.__name__}, {slots} slots: {result}")
 
 
 def stress_case(concentrated):
@@ -72,7 +127,8 @@ def stress_case(concentrated):
     releases = {package: [f"1.{v}.0" for v in range(30)] for package in packages}
     if concentrated:
         releases = {package: ["1.0.0"] for package in packages}
-        releases[packages[1]] = [f"1.{v}.0" for v in range(2901)]
+        releases[packages[1]] = [f"1.{v}.0" for v in range(2900)]
+        releases[packages[5]].append("1.1.0")
     deployments = {}
     advisories = {}
     exposures = []
@@ -108,15 +164,35 @@ def stress_case(concentrated):
     return 179, 1000, deployments, releases, advisories, exposures
 
 
+def stress_pairs(releases, concentrated):
+    packages = list(releases)
+    if concentrated:
+        return [(packages[5], packages[1], "1.300.0")]
+    return [(packages[index + 4], packages[index], "1.1.0") for index in range(4, 24, 8)]
+
+
+def stress_dependencies(releases, concentrated):
+    """Pair released versions with changing dependency bounds at maximum fleet volume."""
+    requirements = {}
+    for holder, required, cutoff in stress_pairs(releases, concentrated):
+        ecosystem = holder[0]
+        cutoff = parse(ecosystem, cutoff)
+        requirements[holder] = {
+            parse(ecosystem, version): ((required, None, cutoff) if index == 0 else (required, cutoff, None),)
+            for index, version in enumerate(releases[holder])}
+    return requirements
+
+
 def benchmark(runs):
     for concentrated in (False, True):
         args = stress_case(concentrated)
+        requirements = stress_dependencies(args[3], concentrated)
         profile = "concentrated" if concentrated else "spread"
         for planner in (make_reference_plan, make_plan):
             durations = []
             for _ in range(runs):
                 started = perf_counter()
-                plan = planner(*args)
+                plan = planner(*args, requirements=requirements)
                 durations.append((perf_counter() - started) * 1000)
                 assert plan
             print(f"{profile:>12} {planner.__name__:>19} {max(durations):8.2f} ms max / {runs} runs")
@@ -126,16 +202,24 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("seeds", nargs="*", type=int)
     parser.add_argument("--jobs", type=int, default=1)
+    parser.add_argument("--profile", choices=PROFILES, action="append")
+    parser.add_argument("--size", choices=("dev", "regular", "full"), default="regular")
     parser.add_argument("--benchmark", type=int, metavar="RUNS")
+    parser.add_argument("--example", action="store_true")
     args = parser.parse_args()
     if args.seeds:
-        print("seed    reference    candidate  improvement", flush=True)
+        print("seed     profile    reference    candidate  improvement   max plan ms", flush=True)
+        cases = [(seed, profile, args.size) for seed in args.seeds
+                 for profile in (args.profile or ["standard"])]
         with ProcessPoolExecutor(max_workers=args.jobs) as pool:
-            for seed, reference, candidate in pool.map(measure, args.seeds):
+            for seed, profile, reference, candidate, latency in pool.map(measure, cases):
                 improvement = 100 * (reference - candidate) / reference if reference else 0
-                print(f"{seed:>4} {reference:>12,} {candidate:>12,} {improvement:>10.2f}%", flush=True)
+                print(f"{seed:>4} {profile:>11} {reference:>12,} {candidate:>12,} "
+                      f"{improvement:>10.2f}% {latency:>12.2f}", flush=True)
     if args.benchmark:
         benchmark(args.benchmark)
+    if args.example:
+        verify_example()
 
 
 if __name__ == "__main__":
