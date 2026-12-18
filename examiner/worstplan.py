@@ -74,6 +74,43 @@ for day in range(DAYS):
             cur.update(ch)
             A.post(f"/deployments/{d}/scans", {"day": day, "packages": [
                 {"package": q, "version": v} for q, v in cur.items()]}, SCANNER)
+# 50 requests in flight at once at full volume: mixed reads, scans, releases, flags, one plan
+import lib  # noqa: E402
+wave_max = []
+for wave in range(6):
+    day = DAYS + wave
+    def job(j, day=day, wave=wave):
+        kind = j % 10
+        if j == 0:
+            return A.post("/plans", {"day": day, "slots": 1000}, OPS)
+        if kind == 1:
+            return A.get(f"/exposures?limit=500&after=wd{(j * 7) % 300:03d}/WA0000")
+        if kind == 2:
+            return A.get("/summary")
+        if kind == 3:
+            return A.post("/releases", {"package": pkgs[30 + j % 70], "version": f"9.{wave}.{j}",
+                                        "day": day}, FEED)
+        if kind == 4:
+            return A.post(f"/advisories/WA{(wave * 50 + j + 300) % 600:04d}/exploited",
+                          {"day": day}, FEED)
+        if kind == 5:
+            return A.get(f"/deployments/wd{j % 300:03d}")
+        if kind == 6:
+            return A.get(f"/exposures?deployment_id=wd{j % 300:03d}&limit=500")
+        return scan((wave * 50 + j) % 300, day=day, shift=wave + 1)
+    import threading as _t
+    gate = _t.Barrier(50)
+    def gated(j):
+        gate.wait()
+        return job(j)
+    with ThreadPoolExecutor(50) as ex:
+        rs = list(ex.map(gated, range(50)))
+    bad = [(r.method, r.path, r.status, r.text[:120]) for r in rs if r.status not in (200, 201, 409)]
+    top = max(rs, key=lambda r: r.dt)
+    wave_max.append(top.dt)
+    print(f"wave {wave} day {day}: 50 in flight, max {top.dt:.3f}s ({top.method} {top.path} "
+          f"{top.status}); unexpected {bad[:3]}", flush=True)
+print(f"50-way waves at full volume: slowest {max(wave_max):.3f}s (limit 1 s, examiner bar 0.5 s)")
 g = A.get("/exposures?limit=500")
 s = A.get("/summary")
 e = A.get("/_test/export", token=None)

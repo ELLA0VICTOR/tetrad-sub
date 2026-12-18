@@ -1,0 +1,540 @@
+seed 14529
+
+--- section health
+PASS E21 GET /health is 200 without a token 
+
+--- section reset
+PASS E26 invalid reset (not json) is 422 
+PASS E26 invalid reset (json array) is 422 
+PASS E26 invalid reset (missing feed_token) is 422 
+PASS E26 invalid reset (unknown top field) is 422 
+PASS E26 invalid reset (unknown team field) is 422 
+PASS E26 invalid reset (unknown deployment field) is 422 
+PASS E26 invalid reset (dup team_id) is 422 
+PASS E26 invalid reset (dup deployment_id) is 422 
+PASS E26 invalid reset (dup token team/feed) is 422 
+PASS E26 invalid reset (dup token ops/scanner) is 422 
+PASS E26 invalid reset (empty token) is 422 
+PASS E26 invalid reset (empty team_id) is 422 
+PASS E26 invalid reset (deployment unknown team) is 422 
+PASS E26 invalid reset (criticality 0) is 422 
+PASS E26 invalid reset (criticality 6) is 422 
+PASS E26 invalid reset (criticality true) is 422 
+PASS E26 invalid reset (criticality '3') is 422 
+PASS E26 invalid reset (windows []) is 422 
+PASS E26 invalid reset (windows [7]) is 422 
+PASS E26 invalid reset (windows [-1]) is 422 
+PASS E26 invalid reset (windows dup) is 422 
+PASS E26 invalid reset (deployment id bad chars) is 422 
+PASS E26 invalid reset (teams not list) is 422 
+PASS E26 invalid resets changed nothing: day still 5 
+PASS E26 invalid resets changed nothing: release still there 
+PASS E26 valid reset is 204 
+PASS E27 after reset day is 0 
+PASS E27 after reset no releases 
+PASS E27 after reset no advisories 
+PASS E27 after reset no scans (last_scan_day null, no packages) 
+PASS E27 plan day 0 after reset 
+PASS E27 plan day 0 again after another reset (plans cleared) 
+PASS E27 summary after reset all zero 
+
+--- section auth
+PASS E28 POST /releases without Authorization is 401 
+PASS E28 POST /releases unknown bearer is 401 
+PASS E28 POST /releases non-Bearer scheme is 401 
+PASS E28 POST /advisories without Authorization is 401 
+PASS E28 POST /advisories unknown bearer is 401 
+PASS E28 POST /advisories non-Bearer scheme is 401 
+PASS E28 POST /advisories/AU1/exploited without Authorization is 401 
+PASS E28 POST /advisories/AU1/exploited unknown bearer is 401 
+PASS E28 POST /advisories/AU1/exploited non-Bearer scheme is 401 
+PASS E28 POST /deployments/dp1/scans without Authorization is 401 
+PASS E28 POST /deployments/dp1/scans unknown bearer is 401 
+PASS E28 POST /deployments/dp1/scans non-Bearer scheme is 401 
+PASS E28 POST /deployments/dp1/changes without Authorization is 401 
+PASS E28 POST /deployments/dp1/changes unknown bearer is 401 
+PASS E28 POST /deployments/dp1/changes non-Bearer scheme is 401 
+PASS E28 POST /tokens without Authorization is 401 
+PASS E28 POST /tokens unknown bearer is 401 
+PASS E28 POST /tokens non-Bearer scheme is 401 
+PASS E28 POST /plans without Authorization is 401 
+PASS E28 POST /plans unknown bearer is 401 
+PASS E28 POST /plans non-Bearer scheme is 401 
+PASS E28 GET /deployments/dp1 without Authorization is 401 
+PASS E28 GET /deployments/dp1 unknown bearer is 401 
+PASS E28 GET /deployments/dp1 non-Bearer scheme is 401 
+PASS E28 GET /exposures without Authorization is 401 
+PASS E28 GET /exposures unknown bearer is 401 
+PASS E28 GET /exposures non-Bearer scheme is 401 
+PASS E28 GET /advisories/AU1 without Authorization is 401 
+PASS E28 GET /advisories/AU1 unknown bearer is 401 
+PASS E28 GET /advisories/AU1 non-Bearer scheme is 401 
+PASS E28 GET /summary without Authorization is 401 
+PASS E28 GET /summary unknown bearer is 401 
+PASS E28 GET /summary non-Bearer scheme is 401 
+PASS E29 POST /releases as ex-scan-tok is 403 
+PASS E29 POST /releases as ex-ops-tok is 403 
+PASS E29 POST /releases as ex-team-ta is 403 
+PASS E29 POST /advisories as ex-scan-tok is 403 
+PASS E29 POST /advisories as ex-ops-tok is 403 
+PASS E29 POST /advisories as ex-team-ta is 403 
+PASS E29 POST /advisories/AU1/exploited as ex-scan-tok is 403 
+PASS E29 POST /advisories/AU1/exploited as ex-ops-tok is 403 
+PASS E29 POST /advisories/AU1/exploited as ex-team-ta is 403 
+PASS E29 POST /deployments/dp1/scans as ex-feed-tok is 403 
+PASS E29 POST /deployments/dp1/scans as ex-ops-tok is 403 
+PASS E29 POST /deployments/dp1/scans as ex-team-ta is 403 
+PASS E29 POST /deployments/dp1/changes as ex-feed-tok is 403 
+PASS E29 POST /deployments/dp1/changes as ex-scan-tok is 403 
+PASS E29 POST /deployments/dp1/changes as ex-team-ta is 403 
+PASS E29 POST /tokens as ex-feed-tok is 403 
+PASS E29 POST /tokens as ex-scan-tok is 403 
+PASS E29 POST /tokens as ex-team-ta is 403 
+PASS E29 POST /plans as ex-feed-tok is 403 
+PASS E29 POST /plans as ex-scan-tok is 403 
+PASS E29 POST /plans as ex-team-ta is 403 
+PASS E29 GET /deployments/dp1 as ex-feed-tok is 403 
+PASS E29 GET /deployments/dp1 as ex-scan-tok is 403 
+PASS E29 GET /exposures as ex-feed-tok is 403 
+PASS E29 GET /exposures as ex-scan-tok is 403 
+PASS E29 GET /advisories/AU1 as ex-feed-tok is 403 
+PASS E29 GET /advisories/AU1 as ex-scan-tok is 403 
+PASS E29 GET /advisories/AU1 as ex-team-ta is 403 
+PASS E29 GET /summary as ex-feed-tok is 403 
+PASS E29 GET /summary as ex-scan-tok is 403 
+PASS E29 GET /summary as ex-team-ta is 403 
+PASS E30 team tb GET other team's deployment is 404 
+PASS E30 team ta GET own deployment is 200 
+PASS E51 team tb /exposures?deployment_id=dp1 (other team) is 404 
+PASS E24 ops GET unknown deployment is 404 
+PASS E24 team GET unknown deployment is 404 
+
+--- section order
+PASS E25 unknown token beats forbidden+bad body 
+PASS E25 forbidden beats unknown path id + bad body 
+PASS E25 forbidden beats unknown path (ops on exploited) 
+PASS E25 unknown path id beats bad body 
+PASS E25 unknown path id beats missing Idempotency-Key 
+PASS E25 unknown path id beats stale day 
+PASS E25 bad body beats stale_time 
+PASS E25 missing key beats stale_time 
+PASS E25 setup 
+PASS E25 key reuse (different body) beats stale_time 
+PASS E25 stale_time beats state conflict (already_released) 
+PASS E25 stale_time beats already_exploited 
+PASS E25 stale_time beats already_exists 
+PASS E25 stale_time beats unknown_release 
+PASS E25 stale_time before unknown team (team_id is body, not path) 
+
+--- section days
+PASS E13 day -1 is 422 
+PASS E13 day 1.5 is 422 
+PASS E13 day '1' is 422 
+PASS E13 day true is 422 
+PASS E13 day null is 422 
+PASS E13 missing day is 422 
+PASS E13 day 1.0 (float) is 422 
+PASS E15 422/409/404/403 at day 50 left highest day at 0 
+PASS E15 day 10 accepted after refusals at 50 
+PASS E14 same day (10) is accepted 
+PASS E14 day 9 < 10 is stale_time 
+PASS E14 stale request changed nothing 
+PASS E15 summary day is 10 
+PASS E14 stale scan 
+PASS E14 stale change 
+PASS E14 stale plan 
+PASS E14 stale token 
+PASS E14 stale token changed nothing (old feed works) 
+PASS E14 stale change changed nothing 
+PASS E14 plan day 10 still possible after stale plan attempt 
+
+--- section versions
+PASS E17 release version '01.0.0' is 422 
+PASS E17 release version '1.0' is 422 
+PASS E17 release version '1.0.0.0' is 422 
+PASS E17 release version '1.0.0-rc1' is 422 
+PASS E17 release version ' 1.0.0' is 422 
+PASS E17 release version '1.0.0 ' is 422 
+PASS E17 release version '1234567890.0.0' is 422 
+PASS E17 release version '-1.0.0' is 422 
+PASS E17 release version '1.0.0\n' is 422 
+PASS E17 release version '1..0' is 422 
+PASS E17 release version 'a.b.c' is 422 
+PASS E17 release version '' is 422 
+PASS E17 release version '1.00.0' is 422 
+PASS E17 release version '+1.0.0' is 422 
+PASS E17 release version '1.0.0.' is 422 
+PASS E17 release version '１.0.0' is 422 
+PASS E17 release version 100 (number) is 422 
+PASS E17 release version 0.0.0 accepted 
+PASS E17 release version 999999999.999999999.999999999 accepted 
+PASS E17 release version 1.9.0 accepted 
+PASS E17 release version 1.10.0 accepted 
+PASS E17 release version 10.0.0 accepted 
+PASS E19 advisory introduced 1.9.0 fixed 1.10.0 (numeric order) accepted 
+PASS E19 introduced newer than fixed is 422 
+PASS E19 introduced == fixed is 422 
+PASS E17 bad version in a range is 422 
+PASS E19 range null/null accepted 
+PASS E19 range missing 'fixed' key is 422 
+PASS E23 range with extra field is 422 
+PASS E18 1.10.0 is not inside [1.9.0,1.10.0) (fixed exclusive, numeric) 
+PASS E19 1.9.0 is inside [1.9.0,1.10.0) (introduced inclusive) 
+PASS E18 10.0.0 not inside [1.9.0,1.10.0) 
+
+--- section names
+PASS E20 package 'Libx' is 422 
+PASS E20 package '-lib' is 422 
+PASS E20 package 'lib_x' is 422 
+PASS E20 package 'lib.x' is 422 
+PASS E20 package '' is 422 
+PASS E20 package 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' is 422 
+PASS E20 package 'lib x' is 422 
+PASS E20 package 'é' is 422 
+PASS E20 package 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' accepted 
+PASS E20 package '0lib' accepted 
+PASS E20 package 'l-i-b-' accepted 
+PASS E20 package '9' accepted 
+PASS E20 advisory_id 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' is 422 
+PASS E20 advisory_id 'a b' is 422 
+PASS E20 advisory_id '' is 422 
+PASS E20 advisory_id 'a/b' is 422 
+PASS E20 advisory_id 'é' is 422 
+PASS E20 advisory_id of 64 allowed chars accepted 
+PASS E20 reset with deployment id 'D.1:x_y-Z' accepted 
+PASS E20 reset with 65-char deployment id is 422 
+
+--- section tokens
+PASS E31 POST /tokens role+team_id is 422 
+PASS E31 POST /tokens neither is 422 
+PASS E31 POST /tokens role ops is 422 
+PASS E31 POST /tokens role team is 422 
+PASS E31 POST /tokens role 1 is 422 
+PASS E31 POST /tokens empty token is 422 
+PASS E31 POST /tokens token number is 422 
+PASS E31 POST /tokens missing token is 422 
+PASS E31 POST /tokens extra field is 422 
+PASS E31 POST /tokens feed key is 422 
+PASS E31 422 token requests changed nothing (old feed works) 
+PASS E32 unknown team is 404 
+PASS E32 token held by ops is token_taken 
+PASS E32 token held by team tb is token_taken 
+PASS E32 token held by feed's own is token_taken 
+PASS E32 token held by scanner is token_taken 
+PASS E31 team token rotation 200 
+PASS E33 answer is {token:{team_id,day}} and omits the token 
+PASS E33 old team token now 401 
+PASS E33 new team token acts as ta 
+PASS E33 new team token still 404 on other team 
+PASS E32 a token held earlier (old ta) is token_taken 
+PASS E31 feed rotation 200 
+PASS E33 feed answer omits token 
+PASS E33 old feed token 401 
+PASS E33 new feed token publishes 
+PASS E32 old feed token cannot be given back to feed 
+PASS E31 scanner rotation 200 
+PASS E33 new scanner scans 
+PASS E33 old scanner 401 
+
+--- section releases_advisories
+PASS E34 201 release body 
+PASS E35 duplicate release 409 
+PASS E34 same version other package ok 
+PASS E23 release extra field 422 
+PASS E37 201 advisory body exact (unreleased package allowed) 
+PASS E37 duplicate advisory id 409 
+PASS E36 advisory ranges 0 is 422 
+PASS E36 advisory ranges 11 is 422 
+PASS E36 advisory sev -1 is 422 
+PASS E36 advisory sev 101 is 422 
+PASS E36 advisory sev 50.5 is 422 
+PASS E36 advisory sev true is 422 
+PASS E36 advisory lik -1 is 422 
+PASS E36 advisory lik 1001 is 422 
+PASS E36 advisory ranges not list is 422 
+PASS E36 advisory ranges 10 accepted 
+PASS E36 advisory sev 0 accepted 
+PASS E36 advisory sev 100 accepted 
+PASS E36 advisory lik 0 accepted 
+PASS E36 advisory lik 1000 accepted 
+PASS E23 advisory extra field 422 
+PASS E38 exploited 200 with exploited_day 9 and rest unchanged 
+PASS E38 exploited again 409 
+PASS E51 exploited unknown id 404 
+PASS E23 exploited extra field 422 
+PASS E39 GET advisory (ops) 
+PASS E39 GET unknown advisory 404 
+
+--- section deployments
+PASS E42 GET deployment before scan 
+PASS E42 scan 200 returns deployment, packages in package order 
+PASS E42 GET deployment after scan 
+PASS E41 package listed twice 422 
+PASS E41 unreleased version 409 
+PASS E41 unreleased package 409 
+PASS E23 scan package entry with extra field 422 
+PASS E22 scan packages missing 422 
+PASS E40 refused scans changed nothing 
+PASS E40 scan replaces everything 
+PASS E40 empty scan = runs nothing 
+PASS E43 change no fields is 422 
+PASS E43 change crit 0 is 422 
+PASS E43 change crit 6 is 422 
+PASS E43 change windows [] is 422 
+PASS E43 change windows [7] is 422 
+PASS E43 change windows dup is 422 
+PASS E43 change extra is 422 
+PASS E43 change crit null is 422 
+PASS E43 change team_id is 422 
+PASS E24 change unknown deployment 404 
+PASS E43 change windows only keeps criticality 
+PASS E43 change criticality only keeps windows 
+
+--- section exposures
+PASS E45 publication opens exposure (opened_day 3, fix_by 10) 
+PASS E46 still open, version is running version, opened/fix_by unchanged 
+PASS E6 moving to another range keeps the same exposure (fix_by 10) 
+PASS E44 change does not move fix_by 
+PASS E48 day 8 <= fix_by 10: not overdue 
+PASS E48 day 10 == fix_by: not overdue 
+PASS E48 day 11 > fix_by: overdue 
+PASS E48 exploited true after flag 
+PASS E45 closes when outside ranges 
+PASS E45 re-hold is a new exposure (opened 13, fix_by 20) 
+PASS E40 package removed closes exposure 
+PASS E47 fix_by bands 7/30/90/180 at boundaries 
+PASS E49 ordered by deployment_id then advisory_id as strings 
+PASS E50 default limit 100 (44 fit, has_more false) 
+PASS E50 pagination limit=7 reproduces the full list 
+PASS E50 limit == count: has_more false 
+PASS E50 limit < count: has_more true 
+PASS E50 after= continues strictly after the given pair 
+PASS E50 after= a pair that does not exist still positions by order 
+PASS E50 deployment_id filter 
+PASS E49 team sees own deployment's exposures 
+PASS E49 team ta sees only its deployments 
+PASS E51 /exposures?limit=0 is 422 
+PASS E51 /exposures?limit=501 is 422 
+PASS E51 /exposures?limit=abc is 422 
+PASS E51 /exposures?limit=-1 is 422 
+PASS E51 /exposures?limit=1.5 is 422 
+PASS E51 /exposures?after=nope is 422 
+PASS E51 /exposures?after=a/b/c is 422 
+PASS E51 /exposures?after=/x is 422 
+PASS E51 /exposures?after=x/ is 422 
+PASS E51 /exposures?after=a%20b/c is 422 
+PASS E50 limit=500 ok 
+PASS E50 limit=1 ok 
+PASS E51 unknown deployment_id filter 404 
+
+--- section summary
+PASS E56 summary day1 
+PASS E55 summary uses criticality as of the change and exploited x10 
+PASS E55 overdue x5 when day > fix_by 
+
+--- section plans_basic
+PASS E52 slots -1 is 422 
+PASS E52 slots 1001 is 422 
+PASS E52 slots 1.5 is 422 
+PASS E52 slots '1' is 422 
+PASS E52 slots true is 422 
+PASS E52 missing slots 422 
+PASS E23 plan extra field 422 
+PASS E52 plan 201 body shape 
+PASS E3 day 0: only p1 (window 0) is upgraded, to a version that closes 
+PASS E54 a plan changes nothing a deployment runs, exposures unchanged 
+PASS E53 second plan for same day 409 
+PASS E52 slots 0 gives empty plan 
+PASS E16 day 10 (mod 7 = 3) upgrades p2 only 
+PASS E43 plan after a change uses the new windows 
+
+--- section idem
+PASS E58 /releases with missing Idempotency-Key is 422 
+PASS E58 /releases with empty Idempotency-Key is 422 
+PASS E58 /releases with 201 chars Idempotency-Key is 422 
+PASS E58 /advisories with missing Idempotency-Key is 422 
+PASS E58 /advisories with empty Idempotency-Key is 422 
+PASS E58 /advisories with 201 chars Idempotency-Key is 422 
+PASS E58 /advisories/I0/exploited with missing Idempotency-Key is 422 
+PASS E58 /advisories/I0/exploited with empty Idempotency-Key is 422 
+PASS E58 /advisories/I0/exploited with 201 chars Idempotency-Key is 422 
+PASS E58 /deployments/dp1/scans with missing Idempotency-Key is 422 
+PASS E58 /deployments/dp1/scans with empty Idempotency-Key is 422 
+PASS E58 /deployments/dp1/scans with 201 chars Idempotency-Key is 422 
+PASS E58 /deployments/dp1/changes with missing Idempotency-Key is 422 
+PASS E58 /deployments/dp1/changes with empty Idempotency-Key is 422 
+PASS E58 /deployments/dp1/changes with 201 chars Idempotency-Key is 422 
+PASS E58 /tokens with missing Idempotency-Key is 422 
+PASS E58 /tokens with empty Idempotency-Key is 422 
+PASS E58 /tokens with 201 chars Idempotency-Key is 422 
+PASS E58 /plans with missing Idempotency-Key is 422 
+PASS E58 /plans with empty Idempotency-Key is 422 
+PASS E58 /plans with 201 chars Idempotency-Key is 422 
+PASS E58 /releases after key-less attempts succeeds (they changed nothing) 
+PASS E58 /advisories after key-less attempts succeeds (they changed nothing) 
+PASS E58 /advisories/I1/exploited after key-less attempts succeeds (they changed nothing) 
+PASS E58 /deployments/dp1/scans after key-less attempts succeeds (they changed nothing) 
+PASS E58 /deployments/dp1/changes after key-less attempts succeeds (they changed nothing) 
+PASS E58 /tokens after key-less attempts succeeds (they changed nothing) 
+PASS E58 /plans after key-less attempts succeeds (they changed nothing) 
+PASS E60 release replay returns identical status+body 
+PASS E60 only one release exists 
+PASS E60 advisory replay identical 
+PASS E62 scan replay at stale day returns first response (not stale_time) 
+PASS E60 scan replay changed nothing (still runs 2.0.0, last_scan_day 3) 
+PASS E60 scan replay did not reopen an exposure 
+PASS E15 replay did not lower/raise day 
+PASS E60 refusal (409 unknown_release) replays as the same refusal after release exists 
+PASS E60 refusal replay changed nothing 
+PASS E60 409 already_released replays identically 
+PASS E61 same key different body 409 
+PASS E61 same key different path 409 
+PASS E61 reuse refusal changed nothing (I2 not exploited) 
+PASS E59 scanner may use a key the feed used (scoped to caller) 
+PASS E59 ops may use a key the feed used 
+PASS E59 feed keeps its keys after a new token (replay of the day-0 release) 
+PASS E59 new feed token, old key, different body -> reuse 
+PASS E60 token request replay returns 200 again (not token_taken) 
+PASS E60 plan replay identical (not already_planned) 
+PASS E53 new key same day already_planned 
+PASS E60 change replay returns first response 
+PASS E60 change replay changed nothing (criticality stays 2) 
+PASS E60 stale refusal replay identical 
+
+--- section export
+PASS E63 export 200 JSON 
+PASS E11 export under 1 s (0.003s) 
+PASS E63 import 204 
+PASS E63 state after import equals exported state 
+PASS E63 highest day restored (3) 
+PASS E63 token at export time works again (feed-exp-1) 
+PASS E63 token issued after export is unknown 
+PASS E63 token held before export is still token_taken (original feed) 
+PASS E63 completed responses travel: release replay identical after import 
+PASS E63 plan replay identical after import 
+PASS E63 plan day 3 already_planned after import (new key) 
+PASS E63 importer plans day 7 exactly as the exporter did 
+PASS E63 importing the same document again is 204 
+PASS E63 import into a reset service 204 
+PASS E63 state equals exported state after reset+import 
+PASS E64 import of foreign doc (empty object) is 422 
+PASS E64 import of foreign doc (array) is 422 
+PASS E64 import of foreign doc (string) is 422 
+PASS E64 import of foreign doc (number) is 422 
+PASS E64 import of foreign doc (null) is 422 
+PASS E64 import of foreign doc (reset body) is 422 
+PASS E64 import of foreign doc (export + extra top-level field) is 422 
+PASS E64 import of foreign doc (export minus field 'checksum') is 422 
+PASS E64 import of non-JSON is 422 
+PASS E64 foreign imports changed nothing 
+
+--- section concurrency
+PASS E7 50 concurrent same-key releases: all identical 201 
+PASS E7 ...and only one release 
+PASS E7 50 concurrent different-key same release: one 201, 49 already_released 
+PASS E7 50 concurrent same advisory: one 201 
+PASS E53 50 concurrent plans same day: one 201 
+PASS E7 concurrent rising days: only 201 or stale_time 
+PASS E15 concurrent rising days: summary day == max accepted 
+PASS E7 50 concurrent feed rotations: exactly one new token works and it is a 200 one 
+PASS E7 50 concurrent scans: all 200 and 50 open exposures, risk exact 
+
+--- section model_fuzz
+PASS E2 model fuzz round 0 (seed 14529) matched model 
+PASS E2 model fuzz round 1 (seed 14529) matched model 
+PASS E2 model fuzz round 2 (seed 14529) matched model 
+PASS E2 model fuzz round 3 (seed 14529) matched model 
+PASS E2 model fuzz round 4 (seed 14529) matched model 
+PASS E2 model fuzz round 5 (seed 14529) matched model 
+
+--- section volume
+PASS E10 reset with 20 teams / 300 deployments 
+PASS E10 3,000 releases accepted (10.2s) 
+PASS E10 600 advisories accepted 
+PASS E10 300 scans x 30 packages accepted 
+PASS E11 summary at full volume 0.004s ({'day': 0, 'exploited_open': 0, 'open_exposures': 20505, 'overdue': 0, 'risk': 3225919}) 
+PASS E3 full-volume plan day 0 slots 50 obeys rules 3/4 (50 upgrades) 
+PASS E3 full-volume plan day 1 slots 1000 obeys rules 3/4 (1000 upgrades) 
+PASS E3 full-volume plan day 2 slots 1000 obeys rules 3/4 (1000 upgrades) 
+PASS E3 full-volume plan day 3 slots 300 obeys rules 3/4 (300 upgrades) 
+PASS E3 full-volume plan day 4 slots 1000 obeys rules 3/4 (1000 upgrades) 
+PASS E3 full-volume plan day 5 slots 300 obeys rules 3/4 (300 upgrades) 
+PASS E3 full-volume plan day 6 slots 50 obeys rules 3/4 (50 upgrades) 
+PASS E3 full-volume plan day 7 slots 300 obeys rules 3/4 (300 upgrades) 
+PASS E63 import at volume 204 
+PASS E11 worst latencies at full volume {'plan': 0.077, 'exposures': 0.01, 'summary': 0.007, 'export': 0.058, 'import': 1.728, 'reset': 0.094} 
+PASS E11 no response at or over its limit during the run so far 
+
+--- section restart
+PASS E12 service healthy after kill (2.9s) 
+PASS E12 state identical after kill -9 
+PASS E12 old feed token still unknown after restart 
+PASS E12 new feed token works after restart 
+PASS E12 release still exists after restart 
+PASS E12 stale_time after restart (day 3 kept) 
+PASS E62 advisory replay identical after restart (and across token change) 
+PASS E62 plan replay identical after restart 
+PASS E62 refusal replay identical after restart 
+PASS E12 kill under load: all 706 acknowledged releases survived 
+
+==== 439 passed, 0 failed, 1 slow responses ====
+  E2    ok     pass=6 fail=0
+  E3    ok     pass=9 fail=0
+  E6    ok     pass=1 fail=0
+  E7    ok     pass=7 fail=0
+  E10   ok     pass=4 fail=0
+  E11   ok     pass=4 fail=0
+  E12   ok     pass=7 fail=0
+  E13   ok     pass=7 fail=0
+  E14   ok     pass=10 fail=0
+  E15   ok     pass=5 fail=0
+  E16   ok     pass=1 fail=0
+  E17   ok     pass=23 fail=0
+  E18   ok     pass=2 fail=0
+  E19   ok     pass=6 fail=0
+  E20   ok     pass=20 fail=0
+  E21   ok     pass=1 fail=0
+  E22   ok     pass=1 fail=0
+  E23   ok     pass=6 fail=0
+  E24   ok     pass=3 fail=0
+  E25   ok     pass=15 fail=0
+  E26   ok     pass=26 fail=0
+  E27   ok     pass=7 fail=0
+  E28   ok     pass=33 fail=0
+  E29   ok     pass=31 fail=0
+  E30   ok     pass=2 fail=0
+  E31   ok     pass=14 fail=0
+  E32   ok     pass=7 fail=0
+  E33   ok     pass=9 fail=0
+  E34   ok     pass=2 fail=0
+  E35   ok     pass=1 fail=0
+  E36   ok     pass=14 fail=0
+  E37   ok     pass=2 fail=0
+  E38   ok     pass=2 fail=0
+  E39   ok     pass=2 fail=0
+  E40   ok     pass=4 fail=0
+  E41   ok     pass=3 fail=0
+  E42   ok     pass=3 fail=0
+  E43   ok     pass=12 fail=0
+  E44   ok     pass=1 fail=0
+  E45   ok     pass=3 fail=0
+  E46   ok     pass=1 fail=0
+  E47   ok     pass=1 fail=0
+  E48   ok     pass=4 fail=0
+  E49   ok     pass=3 fail=0
+  E50   ok     pass=9 fail=0
+  E51   ok     pass=13 fail=0
+  E52   ok     pass=8 fail=0
+  E53   ok     pass=3 fail=0
+  E54   ok     pass=1 fail=0
+  E55   ok     pass=2 fail=0
+  E56   ok     pass=1 fail=0
+  E58   ok     pass=28 fail=0
+  E59   ok     pass=4 fail=0
+  E60   ok     pass=13 fail=0
+  E61   ok     pass=3 fail=0
+  E62   ok     pass=4 fail=0
+  E63   ok     pass=15 fail=0
+  E64   ok     pass=10 fail=0
+  slowest responses outside kill windows: [(1.728, 'volume', 'POST', '/_test/import', 204), (0.098, 'volume', 'POST', '/advisories', 201), (0.096, 'volume', 'POST', '/advisories', 201), (0.095, 'concurrency', 'POST', '/deployments/c15/scans', 200), (0.094, 'volume', 'POST', '/_test/reset', 204), (0.093, 'concurrency', 'POST', '/deployments/c13/scans', 200), (0.091, 'volume', 'POST', '/deployments/vd019/scans', 200), (0.087, 'volume', 'POST', '/advisories', 201)]
+  in flight across a deliberate kill/restart (not counted): [('restart', 'POST', '/releases', 1.033, -1)]

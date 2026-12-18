@@ -1,0 +1,138 @@
+
+=== E8 fresh clone at 7526b8aab2a3e93b562f227c349c4ed675fa4ed0 ===
+HEAD 7526b8aab2a3e93b562f227c349c4ed675fa4ed0
+PASS E8 Dockerfile present
+PASS E8 RUN.md present
+--- RUN.md
+# Run Exposure Stage 1
+
+From this directory, build and start the service with Docker.
+
+```sh
+docker build -t exposure-stage-1 . && docker run --name exposure-stage-1 -e PORT=8080 -p 127.0.0.1:8080:8080 exposure-stage-1
+```
+
+The readiness endpoint is `GET /health`. Initialize the fleet through `POST /_test/reset`.
+The image needs no network access after build. Its SQLite journal is in
+`/data/exposure.sqlite3` inside the container. Use `docker start exposure-stage-1`
+to start the same container again and retain its state.
+--- Dockerfile
+FROM python:3.12-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+WORKDIR /app
+COPY *.py /app/
+RUN mkdir /data && chown 10001:10001 /data
+USER 10001:10001
+EXPOSE 8080
+CMD ["python", "server.py"]
+
+=== E65/E1 special-casing scan (sample ids/tokens in service code; inspect any hit) ===
+no sample identifiers in service code
+
+=== E8 RUN.md command verbatim (fenced block), backgrounded ===
+CMD: docker build -t exposure-stage-1 . && docker run --name exposure-stage-1 -e PORT=8080 -p 127.0.0.1:8080:8080 exposure-stage-1
+healthy after 3.88s
+PASS E8 RUN.md command builds and starts (port 8080)
+
+=== E9/E10 build, then run with --cpus 2 --memory 3g -e PORT ===
+healthy after 1.19s
+PASS E10 healthy within 60s on PORT=20788
+
+=== probe (all sections; restart = docker kill + docker start of the same container) ===
+PASS E10 reset with 20 teams / 300 deployments 
+PASS E10 3,000 releases accepted (10.2s) 
+PASS E10 600 advisories accepted 
+PASS E10 300 scans x 30 packages accepted 
+PASS E11 summary at full volume 0.004s ({'day': 0, 'exploited_open': 0, 'open_exposures': 20505, 'overdue': 0, 'risk': 3225919}) 
+PASS E3 full-volume plan day 0 slots 50 obeys rules 3/4 (50 upgrades) 
+PASS E3 full-volume plan day 1 slots 1000 obeys rules 3/4 (1000 upgrades) 
+PASS E3 full-volume plan day 2 slots 1000 obeys rules 3/4 (1000 upgrades) 
+PASS E3 full-volume plan day 3 slots 300 obeys rules 3/4 (300 upgrades) 
+PASS E3 full-volume plan day 4 slots 1000 obeys rules 3/4 (1000 upgrades) 
+PASS E3 full-volume plan day 5 slots 300 obeys rules 3/4 (300 upgrades) 
+PASS E3 full-volume plan day 6 slots 50 obeys rules 3/4 (50 upgrades) 
+PASS E3 full-volume plan day 7 slots 300 obeys rules 3/4 (300 upgrades) 
+PASS E63 import at volume 204 
+PASS E11 worst latencies at full volume {'plan': 0.077, 'exposures': 0.01, 'summary': 0.007, 'export': 0.058, 'import': 1.728, 'reset': 0.094} 
+PASS E11 no response at or over its limit during the run so far 
+
+--- section restart
+PASS E12 service healthy after kill (2.9s) 
+PASS E12 state identical after kill -9 
+PASS E12 old feed token still unknown after restart 
+PASS E12 new feed token works after restart 
+PASS E12 release still exists after restart 
+PASS E12 stale_time after restart (day 3 kept) 
+PASS E62 advisory replay identical after restart (and across token change) 
+PASS E62 plan replay identical after restart 
+PASS E62 refusal replay identical after restart 
+PASS E12 kill under load: all 706 acknowledged releases survived 
+
+==== 439 passed, 0 failed, 1 slow responses ====
+  E2    ok     pass=6 fail=0
+  E3    ok     pass=9 fail=0
+  E6    ok     pass=1 fail=0
+  E7    ok     pass=7 fail=0
+  E10   ok     pass=4 fail=0
+  E11   ok     pass=4 fail=0
+  E12   ok     pass=7 fail=0
+  E13   ok     pass=7 fail=0
+  E14   ok     pass=10 fail=0
+  E15   ok     pass=5 fail=0
+  E16   ok     pass=1 fail=0
+  E17   ok     pass=23 fail=0
+  E18   ok     pass=2 fail=0
+  E19   ok     pass=6 fail=0
+  E20   ok     pass=20 fail=0
+  E21   ok     pass=1 fail=0
+  E22   ok     pass=1 fail=0
+  E23   ok     pass=6 fail=0
+  E24   ok     pass=3 fail=0
+  E25   ok     pass=15 fail=0
+  E26   ok     pass=26 fail=0
+  E27   ok     pass=7 fail=0
+  E28   ok     pass=33 fail=0
+  E29   ok     pass=31 fail=0
+  E30   ok     pass=2 fail=0
+  E31   ok     pass=14 fail=0
+  E32   ok     pass=7 fail=0
+  E33   ok     pass=9 fail=0
+  E34   ok     pass=2 fail=0
+  E35   ok     pass=1 fail=0
+  E36   ok     pass=14 fail=0
+  E37   ok     pass=2 fail=0
+  E38   ok     pass=2 fail=0
+  E39   ok     pass=2 fail=0
+  E40   ok     pass=4 fail=0
+  E41   ok     pass=3 fail=0
+  E42   ok     pass=3 fail=0
+  E43   ok     pass=12 fail=0
+  E44   ok     pass=1 fail=0
+  E45   ok     pass=3 fail=0
+  E46   ok     pass=1 fail=0
+  E47   ok     pass=1 fail=0
+  E48   ok     pass=4 fail=0
+  E49   ok     pass=3 fail=0
+  E50   ok     pass=9 fail=0
+  E51   ok     pass=13 fail=0
+  E52   ok     pass=8 fail=0
+  E53   ok     pass=3 fail=0
+  E54   ok     pass=1 fail=0
+  E55   ok     pass=2 fail=0
+  E56   ok     pass=1 fail=0
+  E58   ok     pass=28 fail=0
+  E59   ok     pass=4 fail=0
+  E60   ok     pass=13 fail=0
+  E61   ok     pass=3 fail=0
+  E62   ok     pass=4 fail=0
+  E63   ok     pass=15 fail=0
+  E64   ok     pass=10 fail=0
+  slowest responses outside kill windows: [(1.728, 'volume', 'POST', '/_test/import', 204), (0.098, 'volume', 'POST', '/advisories', 201), (0.096, 'volume', 'POST', '/advisories', 201), (0.095, 'concurrency', 'POST', '/deployments/c15/scans', 200), (0.094, 'volume', 'POST', '/_test/reset', 204), (0.093, 'concurrency', 'POST', '/deployments/c13/scans', 200), (0.091, 'volume', 'POST', '/deployments/vd019/scans', 200), (0.087, 'volume', 'POST', '/advisories', 201)]
+  in flight across a deliberate kill/restart (not counted): [('restart', 'POST', '/releases', 1.033, -1)]
+mem 19.96MiB / 3GiB cpu 0.01%
+
+=== E9 no outbound network at run time: --network none ===
+PASS E9 healthy with --network none
+
+OVERALL (examiner run.sh): PASS  commit 7526b8aab2a3e93b562f227c349c4ed675fa4ed0

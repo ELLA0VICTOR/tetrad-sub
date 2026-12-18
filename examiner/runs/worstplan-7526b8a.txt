@@ -1,0 +1,20 @@
+summary 0.004 {'day': 0, 'exploited_open': 0, 'open_exposures': 113340, 'overdue': 0, 'risk': 16928529}
+day 0 plan 201 0.084s upgrades 1000
+day 1 plan 201 0.103s upgrades 1000
+day 2 plan 201 0.080s upgrades 1000
+day 3 plan 201 0.077s upgrades 1000
+day 4 plan 201 0.077s upgrades 1000
+day 5 plan 201 0.084s upgrades 1000
+day 6 plan 201 0.106s upgrades 1000
+wave 0 day 7: 50 in flight, max 0.302s (POST /deployments/wd028/scans 200); unexpected []
+wave 1 day 8: 50 in flight, max 0.319s (GET /deployments/wd045 200); unexpected []
+wave 2 day 9: 50 in flight, max 0.415s (POST /releases 201); unexpected []
+wave 3 day 10: 50 in flight, max 0.378s (POST /deployments/wd177/scans 200); unexpected []
+wave 4 day 11: 50 in flight, max 0.339s (POST /advisories/WA0504/exploited 200); unexpected []
+wave 5 day 12: 50 in flight, max 0.336s (POST /deployments/wd257/scans 200); unexpected []
+50-way waves at full volume: slowest 0.415s (limit 1 s, examiner bar 0.5 s)
+worst plan 0.106s; exposures page 0.007s; summary 0.004s {'day': 12, 'exploited_open': 7523, 'open_exposures': 98240, 'overdue': 4581, 'risk': 35506002}; export 0.077s (4463648 bytes); import 204 2.378s
+
+real	0m25.344s
+user	0m5.551s
+sys	0m5.558s

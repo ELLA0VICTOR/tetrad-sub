@@ -21,6 +21,9 @@ FEED, SCANNER, OPS = "ex-feed-tok", "ex-scan-tok", "ex-ops-tok"
 RESULTS: list[tuple[str, str, bool, str]] = []
 SLOW: list[tuple] = []
 CURRENT = [""]
+RESTARTS: list[list] = []   # [t_kill_start, t_healthy] windows of deliberate container kills
+TOP: list[tuple] = []       # slowest responses (dt, section, method, path, status, t0, t1)
+HALF = 0.5                  # examiner mandate: fail any reply over half its limit
 _lock = threading.Lock()
 
 
@@ -87,9 +90,14 @@ class Api:
         dt = time.monotonic() - t0
         if limit is None:
             limit = LONG_LIMIT if path in ("/_test/reset", "/_test/import") else LIMIT
-        if dt >= limit:
-            with _lock:
-                SLOW.append((CURRENT[0], method, path, round(dt, 3)))
+        t1 = t0 + dt
+        with _lock:
+            if dt >= limit * HALF:
+                SLOW.append((CURRENT[0], method, path, round(dt, 3), status, t0, t1, limit))
+            TOP.append((round(dt, 3), CURRENT[0], method, path, status, t0, t1))
+            if len(TOP) > 400:
+                TOP.sort(reverse=True)
+                del TOP[40:]
         return Resp(status, text, dt, method, path)
 
     # conveniences
@@ -191,9 +199,19 @@ def summary_line():
     for rid in sorted(by, key=lambda x: (len(x), x)):
         p, f = by[rid]
         print(f"  {rid:5s} {'REJECT' if f else 'ok    '} pass={p} fail={f}")
-    if SLOW:
-        print("  slow (>= limit):", SLOW[:20])
-    return 1 if fails or SLOW else 0
+    def in_restart(t0, t1):
+        return any(t0 <= (b if b else t1) and t1 >= a for a, b in RESTARTS)
+    real = [x for x in SLOW if not in_restart(x[5], x[6])]
+    kill = [x for x in SLOW if in_restart(x[5], x[6])]
+    top = sorted((x for x in TOP if not in_restart(x[5], x[6])), reverse=True)[:8]
+    print("  slowest responses outside kill windows:", [x[:5] for x in top])
+    if kill:
+        print("  in flight across a deliberate kill/restart (not counted):",
+              [x[:5] for x in kill[:10]])
+    if real:
+        print("  SLOW (> half of limit, outside kill windows):",
+              [x[:5] + (x[7],) for x in real[:20]])
+    return 1 if fails or real else 0
 
 
 def die(msg):

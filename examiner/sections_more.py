@@ -408,11 +408,14 @@ def s_volume():
 # ------------------------------------------------------------------ restart (kill -9)
 def restart():
     t0 = time.monotonic()
+    window = [t0, None]
+    lib.RESTARTS.append(window)
     p = subprocess.run(ARGS.restart_cmd, shell=True, capture_output=True, text=True)
     for _ in range(240):
         if A.call("GET", "/health", timeout=2).status == 200:
             break
         time.sleep(0.25)
+    window[1] = time.monotonic()
     return time.monotonic() - t0, p
 
 
