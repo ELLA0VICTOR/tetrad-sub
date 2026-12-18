@@ -119,11 +119,36 @@ def validate_reset(body):
     distinct(deployment_ids)
 
 
-def validate_operation(operation, body, *, legacy=False):
+def validate_range(ecosystem, interval):
+    object_fields(interval, ("introduced", "fixed"))
+    lower, upper = interval["introduced"], interval["fixed"]
+    lower_key = validate_version(ecosystem, lower) if lower is not None else None
+    upper_key = validate_version(ecosystem, upper) if upper is not None else None
+    require(lower_key is None or upper_key is None or lower_key < upper_key, "Introduced must precede fixed.")
+
+
+def validate_requirements(ecosystem, package, requirements):
+    array(requirements)
+    require(len(requirements) <= 10, "Expected at most ten requirements.")
+    names = {package}
+    for requirement in requirements:
+        object_fields(requirement, ("package", "range"))
+        name = requirement["package"]
+        matching(name, PACKAGE)
+        require(name not in names, "Required packages must be distinct and different from the release package.")
+        names.add(name)
+        validate_range(ecosystem, requirement["range"])
+
+
+def validate_operation(operation, body, *, legacy=False, dependencies=True):
     ecosystem_field = () if legacy else ("ecosystem",)
     if operation in ("release", "yank"):
-        object_fields(body, ("day", "package", "version"), ecosystem_field)
-        validate_version(validate_package(body), body["version"])
+        release_requirements = ("requires",) if operation == "release" and dependencies and not legacy else ()
+        object_fields(body, ("day", "package", "version"), ecosystem_field + release_requirements)
+        ecosystem = validate_package(body)
+        validate_version(ecosystem, body["version"])
+        if "requires" in body:
+            validate_requirements(ecosystem, body["package"], body["requires"])
     elif operation == "advisory":
         object_fields(body, ("day", "advisory_id", "package", "ranges", "severity", "likelihood"), ecosystem_field)
         matching(body["advisory_id"], ID)
@@ -133,11 +158,7 @@ def validate_operation(operation, body, *, legacy=False):
         array(body["ranges"])
         require(1 <= len(body["ranges"]) <= 10, "Expected one to ten advisory ranges.")
         for interval in body["ranges"]:
-            object_fields(interval, ("introduced", "fixed"))
-            lower, upper = interval["introduced"], interval["fixed"]
-            lower_key = validate_version(ecosystem, lower) if lower is not None else None
-            upper_key = validate_version(ecosystem, upper) if upper is not None else None
-            require(lower_key is None or upper_key is None or lower_key < upper_key, "Introduced must precede fixed.")
+            validate_range(ecosystem, interval)
     elif operation == "exploit_flag":
         object_fields(body, ("day",))
     elif operation == "scan":

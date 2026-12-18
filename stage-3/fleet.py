@@ -32,7 +32,9 @@ class Fleet:
         self.tokens = {}
         self.token_history = set()
         self.deployments = {}
+        self.deployment_history = {}
         self.releases = {}
+        self.requirements = {}
         self.yanked = set()
         self.freezes = {}
         self.advisories = {}
@@ -42,10 +44,14 @@ class Fleet:
         self.matching_by_version = {}
         self.exposures = {}
         self.exposure_index = {}
+        self.exposure_history = {}
         self.totals = ExposureTotals()
         self.plans = {}
         self.completed = {}
         self.summary_cache = None
+        self.summary_days = []
+        self.summary_history = []
+        self.history_floor = 0
         if reset is not None:
             for role in ("feed", "scanner", "ops"):
                 self.set_token((role, ""), reset[f"{role}_token"])
@@ -58,6 +64,8 @@ class Fleet:
                 }
                 self.exposures[deployment_id] = {}
                 self.exposure_index[deployment_id] = {}
+                self.exposure_history[deployment_id] = {}
+                self.remember_deployment(deployment_id, 0)
 
     def set_token(self, caller, token):
         if caller in self.tokens:
@@ -82,8 +90,23 @@ class Fleet:
         elif resource == "advisory" and identifier not in self.advisories:
             missing("Advisory not found.")
 
-    def deployment_view(self, identifier):
-        deployment = self.deployments[identifier]
+    def remember_deployment(self, identifier, day):
+        days, snapshots = self.deployment_history.setdefault(identifier, ([], []))
+        snapshot = self.deployments[identifier].copy()
+        if days and days[-1] == day:
+            snapshots[-1] = snapshot
+        else:
+            days.append(day)
+            snapshots.append(snapshot)
+
+    def deployment_at(self, identifier, day):
+        if day == self.day:
+            return self.deployments[identifier]
+        days, snapshots = self.deployment_history[identifier]
+        return snapshots[bisect_right(days, day) - 1]
+
+    def deployment_view(self, identifier, day=None):
+        deployment = self.deployment_at(identifier, self.day if day is None else day)
         return {
             **deployment,
             "packages": [
@@ -113,7 +136,14 @@ class Fleet:
         return versions[key]
 
     def open_exposure(self, deployment_id, advisory_id, package, version, day):
-        exposure = {
+        exposure = self.exposure_record(deployment_id, advisory_id, package, version, day)
+        self.exposures[deployment_id][advisory_id] = exposure
+        self.exposure_index[deployment_id].setdefault(package[0], set()).add(advisory_id)
+        self.exposure_history[deployment_id].setdefault(advisory_id, []).append(day)
+        self.totals.update(exposure, self.day, 1, self.deployments[deployment_id]["criticality"])
+
+    def exposure_record(self, deployment_id, advisory_id, package, version, day):
+        return {
             "deployment_id": deployment_id,
             "advisory_id": advisory_id,
             "ecosystem": package[0],
@@ -122,9 +152,6 @@ class Fleet:
             "opened_day": day,
             "fix_by": fix_by(day, self.advisories[advisory_id]["severity"]),
         }
-        self.exposures[deployment_id][advisory_id] = exposure
-        self.exposure_index[deployment_id].setdefault(package[0], set()).add(advisory_id)
-        self.totals.update(exposure, self.day, 1, self.deployments[deployment_id]["criticality"])
 
     def release(self, body):
         package = package_identity(body)
@@ -133,7 +160,41 @@ class Fleet:
         if key in versions:
             conflict("already_released", "This version is already released.")
         versions[key] = body["version"]
-        return 201, {"release": {**body, "ecosystem": package[0]}}
+        requirements = body.get("requires", [])
+        if requirements:
+            ecosystem = package[0]
+            self.requirements.setdefault(package, {})[key] = tuple(
+                (
+                    (ecosystem, requirement["package"]),
+                    version_key(ecosystem, requirement["range"]["introduced"]),
+                    version_key(ecosystem, requirement["range"]["fixed"]),
+                )
+                for requirement in requirements
+            )
+        return 201, {"release": {**body, "ecosystem": package[0], "requires": requirements}}
+
+    def dependency_sources(self, packages):
+        edges = {}
+        required = set()
+        for package, version in packages.items():
+            requirements = self.requirements.get(package, {}).get(version_key(package[0], version), ())
+            targets = [target for target, _, _ in requirements if target in packages]
+            if targets:
+                edges[package] = targets
+                required.update(targets)
+
+        sources = {package: [] for package in packages}
+        for top in sorted(packages.keys() - required):
+            pending = [top]
+            reached = set()
+            while pending:
+                package = pending.pop()
+                if package in reached:
+                    continue
+                reached.add(package)
+                sources[package].append(top[1])
+                pending.extend(edges.get(package, ()))
+        return sources
 
     def yank(self, body):
         ecosystem, package = package_identity(body)
@@ -212,12 +273,14 @@ class Fleet:
                 for advisory_id in before - after:
                     exposure = exposures.pop(advisory_id)
                     self.exposure_index[identifier][package[0]].remove(advisory_id)
+                    self.exposure_history[identifier][advisory_id].append(body["day"])
                     self.totals.update(exposure, self.day, -1, -deployment["criticality"])
                 for advisory_id in before & after:
                     exposures[advisory_id]["version"] = version
                 for advisory_id in after - before:
                     self.open_exposure(identifier, advisory_id, package, version, body["day"])
         deployment.update(packages=packages, last_scan_day=body["day"])
+        self.remember_deployment(identifier, body["day"])
         return 200, {"deployment": self.deployment_view(identifier)}
 
     def change(self, identifier, body):
@@ -229,6 +292,7 @@ class Fleet:
         for field in ("criticality", "windows"):
             if field in body:
                 deployment[field] = body[field]
+        self.remember_deployment(identifier, body["day"])
         return 200, {"deployment": self.deployment_view(identifier)}
 
     def rotate(self, body):
@@ -259,7 +323,7 @@ class Fleet:
             frozen = {identifier for identifier in self.freezes if self.is_frozen(identifier, day)}
             upgrades = make_plan(
                 day, slots, self.deployments, releases, self.advisories, exposures,
-                yanked=self.yanked, frozen=frozen,
+                yanked=self.yanked, frozen=frozen, requirements=self.requirements,
             )
         else:
             upgrades = []
@@ -271,6 +335,7 @@ class Fleet:
         day = body["day"]
         if day < self.day:
             conflict("stale_time", "The day precedes the highest accepted day.")
+        checkpoints = list(self.totals.history(self.day, day, self.advisories)) if day > self.day else ()
         if operation == "release":
             result = self.release(body)
         elif operation == "yank":
@@ -291,10 +356,43 @@ class Fleet:
             result = self.plan(body, saved_upgrades)
         else:
             raise ValueError(f"Unknown operation: {operation}")
+        for summary in checkpoints:
+            self.summary_days.append(summary["day"])
+            self.summary_history.append(summary)
         self.day = day
         self.totals.advance(day)
         self.summary_cache = None
         return result
+
+    def as_of(self, params):
+        values = params.get("as_of", ())
+        if not values:
+            return self.day
+        require(len(values) == 1, "Provide at most one as_of.")
+        value = values[0]
+        require(value.isascii() and value.isdecimal(), "Invalid as_of day.")
+        digits = value.lstrip("0") or "0"
+        highest = str(self.day)
+        require((len(digits), digits) <= (len(highest), highest), "as_of exceeds the highest accepted day.")
+        day = int(digits)
+        require(day >= self.history_floor, "as_of precedes the available history.")
+        return day
+
+    def historic_exposures(self, identifier, packages, ecosystem, day):
+        history = self.exposure_history[identifier]
+        exposures = {}
+        for package, version in packages.items():
+            if ecosystem is not None and package[0] != ecosystem:
+                continue
+            for advisory_id in self.matching_advisories(package, version_key(package[0], version)):
+                transitions = history.get(advisory_id, ())
+                # Each list alternates opening and closing days, including same-day changes.
+                index = bisect_right(transitions, day)
+                if index % 2:
+                    exposures[advisory_id] = self.exposure_record(
+                        identifier, advisory_id, package, version, transitions[index - 1],
+                    )
+        return exposures
 
     def list_exposures(self, query, caller):
         params = parse_qs(query, keep_blank_values=True)
@@ -317,7 +415,9 @@ class Fleet:
             validate_ecosystem(ecosystem)
         limit_text = params.get("limit", ["100"])[0]
         require(limit_text.isascii() and limit_text.isdecimal(), "Invalid exposure page limit.")
-        limit = int(limit_text)
+        limit_digits = limit_text.lstrip("0")
+        require(0 < len(limit_digits) <= 3, "Exposure page limit must be from 1 to 500.")
+        limit = int(limit_digits)
         require(1 <= limit <= 500, "Exposure page limit must be from 1 to 500.")
         cursor = params.get("after", [None])[0]
         after_deployment, after_advisory = "", ""
@@ -326,39 +426,54 @@ class Fleet:
             require(len(parts) == 2 and all(ID.fullmatch(part) for part in parts), "Invalid exposure cursor.")
             after_deployment, after_advisory = parts
 
+        day = self.as_of(params)
         page = []
         for identifier in identifiers:
             if identifier < after_deployment:
                 continue
-            exposures = self.exposures[identifier]
-            if ecosystem is None:
+            packages = self.deployment_at(identifier, day)["packages"]
+            if day != self.day:
+                exposures = self.historic_exposures(identifier, packages, ecosystem, day)
                 advisory_ids = sorted(exposures)
             else:
-                advisory_ids = sorted(self.exposure_index[identifier].get(ecosystem, ()))
+                exposures = self.exposures[identifier]
+                if ecosystem is None:
+                    advisory_ids = sorted(exposures)
+                else:
+                    advisory_ids = sorted(self.exposure_index[identifier].get(ecosystem, ()))
             start = bisect_right(advisory_ids, after_advisory) if identifier == after_deployment else 0
+            sources = None
             for advisory_id in advisory_ids[start:]:
-                exposure = exposures[advisory_id]
                 if len(page) == limit:
                     return {"exposures": page, "has_more": True}
+                if sources is None:
+                    sources = self.dependency_sources(packages)
+                exposure = exposures[advisory_id]
+                exploited_day = self.advisories[advisory_id]["exploited_day"]
                 page.append({
                     **exposure,
-                    "exploited": self.advisories[advisory_id]["exploited_day"] is not None,
-                    "overdue": self.day > exposure["fix_by"],
+                    "via": sources[package_identity(exposure)],
+                    "exploited": exploited_day is not None and exploited_day <= day,
+                    "overdue": day > exposure["fix_by"],
                 })
         return {"exposures": page, "has_more": False}
 
-    def summary(self):
+    def summary(self, day):
+        if day != self.day:
+            index = bisect_right(self.summary_days, day) - 1
+            return {**self.summary_history[index], "day": day}
         if self.summary_cache is None:
             self.summary_cache = self.totals.summary(self.day, self.advisories)
         return self.summary_cache
 
     def read(self, operation, identifier, query, caller):
         if operation == "get_deployment":
-            return {"deployment": self.deployment_view(identifier)}
+            day = self.as_of(parse_qs(query, keep_blank_values=True))
+            return {"deployment": self.deployment_view(identifier, day)}
         if operation == "get_advisory":
             return {"advisory": self.advisories[identifier].copy()}
         if operation == "exposures":
             return self.list_exposures(query, caller)
         if operation == "summary":
-            return self.summary()
+            return self.summary(self.as_of(parse_qs(query, keep_blank_values=True)))
         raise ValueError(f"Unknown operation: {operation}")

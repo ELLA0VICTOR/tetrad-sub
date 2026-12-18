@@ -15,7 +15,9 @@ from validation import (
 
 
 LEGACY_FORMAT = "exposure-stage-1-journal-v1"
-FORMAT = "exposure-stage-2-journal-v1"
+STAGE_TWO_FORMAT = "exposure-stage-2-journal-v1"
+FORMAT = "exposure-stage-3-journal-v1"
+FORMATS = (LEGACY_FORMAT, STAGE_TWO_FORMAT, FORMAT)
 LOGGER = logging.getLogger(__name__)
 
 
@@ -77,7 +79,8 @@ def legacy_view(value):
     return value
 
 
-def replay_write(fleet, record, verify, legacy):
+def replay_write(fleet, record, verify, source_format):
+    legacy = source_format == LEGACY_FORMAT
     role, caller_id, key, path, body, status, response_text = record[:7]
     caller = (role, caller_id)
     route, identifier = resolve("POST", path)
@@ -87,7 +90,7 @@ def replay_write(fleet, record, verify, legacy):
         require((caller, key) not in fleet.completed, "Repeated journal key.")
         require(not legacy or route.operation not in ("yank", "freeze"), "Invalid stage 1 operation.")
         fleet.check_resource(route.resource, identifier, caller)
-        validate_operation(route.operation, body, legacy=legacy)
+        validate_operation(route.operation, body, legacy=legacy, dependencies=source_format == FORMAT)
 
     saved_upgrades = None
     if route.operation == "plan" and status == 201:
@@ -100,6 +103,8 @@ def replay_write(fleet, record, verify, legacy):
     actual_status, payload = apply_write(fleet, route, identifier, body, caller, saved_upgrades)
     response = response_text.encode("ascii")
     if verify:
+        if source_format != FORMAT and route.operation == "release" and actual_status == 201:
+            payload["release"].pop("requires")
         if legacy:
             payload = legacy_view(payload)
         require(actual_status == status and encode(payload) == response, "Inconsistent journal response.")
@@ -108,22 +113,27 @@ def replay_write(fleet, record, verify, legacy):
 
 def restore(records, verify=False):
     fleet = Fleet()
-    stage_two_seen = False
+    latest_format = 0
     for index, record in enumerate(records):
         if index == 0:
             if verify:
                 validate_reset(record)
             fleet = Fleet(record)
         else:
-            legacy = len(record) == 8
             if verify:
                 require(
                     isinstance(record, list)
-                    and (len(record) == 7 or (legacy and record[7] == LEGACY_FORMAT and not stage_two_seen)),
+                    and (len(record) == 7 or (len(record) == 8 and record[7] in FORMATS[:-1])),
                     "Invalid journal record.",
                 )
-            stage_two_seen = stage_two_seen or not legacy
-            replay_write(fleet, record, verify, legacy)
+            source_format = record[7] if len(record) == 8 else FORMAT
+            if verify:
+                format_index = FORMATS.index(source_format)
+                require(format_index >= latest_format, "Invalid journal format order.")
+                latest_format = format_index
+            replay_write(fleet, record, verify, source_format)
+            if source_format != FORMAT:
+                fleet.history_floor = fleet.day
     return fleet
 
 
@@ -212,7 +222,7 @@ def import_document(raw):
         document = read_json(raw)
         object_fields(document, ("format", "records", "checksum"))
         state_format = document["format"]
-        require(state_format in (LEGACY_FORMAT, FORMAT), "Unrecognized state format.")
+        require(state_format in FORMATS, "Unrecognized state format.")
         require(isinstance(document["records"], list), "Invalid state journal.")
         checksum = document["checksum"]
         require(isinstance(checksum, str) and checksum.isascii(), "Invalid state checksum.")
@@ -222,12 +232,20 @@ def import_document(raw):
         for record in records:
             update_digest(digest, record)
         require(hmac.compare_digest(digest.hexdigest(), checksum), "Invalid state checksum.")
-        if state_format == LEGACY_FORMAT:
+        if state_format != FORMAT:
+            def old_record(record):
+                return isinstance(record, list) and (
+                    len(record) == 7 or
+                    (state_format == STAGE_TWO_FORMAT and len(record) == 8 and record[7] == LEGACY_FORMAT)
+                )
+
             require(
-                all(isinstance(record, list) and len(record) == 7 for record in decoded[1:]),
-                "Invalid stage 1 journal record.",
+                all(old_record(record) for record in decoded[1:]),
+                "Invalid earlier stage journal record.",
             )
-            decoded = decoded[:1] + [[*record, LEGACY_FORMAT] for record in decoded[1:]]
+            decoded = decoded[:1] + [
+                [*record, state_format] if len(record) == 7 else record for record in decoded[1:]
+            ]
             records = [encode(record) for record in decoded]
             digest = new_digest()
             for record in records:
