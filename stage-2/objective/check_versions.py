@@ -1,6 +1,7 @@
 """Compare generated and boundary version spellings to the supplied world oracle."""
 
 import random
+from itertools import product
 
 import world_2
 from versions import ECOSYSTEMS, parse
@@ -28,16 +29,17 @@ def check(ecosystem, texts, randomizer):
         else:
             assert key is not None, (ecosystem, spelling)
             valid.append(spelling)
-    for _ in range(30000):
-        left = randomizer.choice(valid)
-        right = randomizer.choice(valid)
+    boundary_cases = [text for text in CASES[ecosystem] if text in valid]
+    random_pairs = [(randomizer.choice(valid), randomizer.choice(valid)) for _ in range(30000)]
+    pairs = [*product(boundary_cases, repeat=2), *random_pairs]
+    for left, right in pairs:
         assert (parse(ecosystem, left) < parse(ecosystem, right)) == (
             world_2.order(ecosystem, left) < world_2.order(ecosystem, right)
         ), (ecosystem, left, right)
         assert (parse(ecosystem, left) == parse(ecosystem, right)) == (
             world_2.same(ecosystem, left, right)
         ), (ecosystem, left, right)
-    print(f"{ecosystem}: {len(texts)} validation inputs, 30000 ordering/equality pairs")
+    print(f"{ecosystem}: {len(texts)} validation inputs, {len(pairs)} ordering/equality pairs")
 
 
 def main():
