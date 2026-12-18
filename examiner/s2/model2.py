@@ -246,3 +246,41 @@ def oracle_plan(plan, day, slots, st: Model, released_text_strict=True):
             if len(probs) > 6:
                 break
     return probs
+
+
+def starting_policy(st: Model, day, slots):
+    """Examiner's own reading of the stage-2 'A starting policy' (on top of stage-1 §14).
+    Returns the set of (deployment_id, ecosystem, package, version-as-released)."""
+    cands = []
+    for (dep, aid), e in st.open.items():
+        d, a = st.deps[dep], st.advs[aid]
+        eco, pkg = a["eco"], a["package"]
+        if day % 7 not in d["windows"] or st.frozen(dep, day):
+            continue
+        cur = d["running"][(eco, pkg)]
+        closers = [v for v in st.releases.get((eco, pkg), [])
+                   if (eco, pkg, v) not in st.yanked and V.cmp(eco, v, cur) > 0
+                   and not V.in_any(eco, v, a["ranges"])]
+        if not closers:
+            continue
+        w = d["crit"] * a["severity"]
+        if a["exploited"] is not None and a["exploited"] <= day:
+            w *= 10
+        if day > e["fix_by"]:
+            w *= 5
+        cands.append((-w, dep, aid, eco, pkg, sorted(closers, key=V.sort_key(eco))))
+    cands.sort(key=lambda c: (c[0], c[1], c[2]))
+    plan, have, groups, used = set(), set(), set(), 0
+    for _, dep, aid, eco, pkg, closers in cands:
+        if (dep, eco, pkg) in have:
+            continue
+        for v in closers:
+            cost = 1 if eco == "plain" else (0 if (eco, pkg, v) in groups else 1)
+            if used + cost <= slots:
+                plan.add((dep, eco, pkg, v))
+                have.add((dep, eco, pkg))
+                if eco != "plain":
+                    groups.add((eco, pkg, v))
+                used += cost
+                break
+    return plan

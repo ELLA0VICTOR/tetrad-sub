@@ -733,6 +733,16 @@ def s_fuzz():
                 slots = rng.choice([0, 1, 1, 2, 3, 5, 50])
                 r = plan(day, slots)
                 ok = st.plan(day, r)
+                if ok is True and r.status == 201 and ARGS.ref_policy:
+                    from model2 import starting_policy
+                    want = starting_policy(st, day, slots)
+                    got = {(u["deployment_id"], u["ecosystem"], u["package"], u["version"])
+                           for u in r.json["plan"]["upgrades"]}
+                    if got != want:
+                        bad.append(("N33", f"round {rnd} step {step} plan day {day} slots {slots}"
+                                    " differs from examiner starting policy",
+                                    {"extra": sorted(got - want)[:4],
+                                     "missing": sorted(want - got)[:4]}))
                 if ok is True and r.status == 201:
                     probs = oracle_plan(r.json["plan"], day, slots, st)
                     if probs:
@@ -897,6 +907,8 @@ def main():
     ap.add_argument("--restart-cmd", default="")
     ap.add_argument("--seed", type=int, default=int(time.time()) % 100000)
     ap.add_argument("--fuzz-rounds", type=int, default=6)
+    ap.add_argument("--ref-policy", action="store_true",
+                    help="also require each fuzz plan to equal the examiner's starting policy")
     ap.add_argument("--fuzz-steps", type=int, default=70)
     ap.add_argument("--order-pairs", type=int, default=60)
     ap.add_argument("--volume-days", type=int, default=20)
