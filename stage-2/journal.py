@@ -9,17 +9,18 @@ from threading import Condition, Lock, Thread
 from fleet import Fleet
 from routing import resolve
 from validation import (
-    RequestError, encode, object_fields, read_json, require, validate_operation, validate_reset,
-    version_tuple,
+    ID, RequestError, encode, matching, object_fields, package_identity, read_json, require,
+    validate_operation, validate_package, validate_reset, validate_version, version_key,
 )
 
 
-FORMAT = "exposure-stage-1-journal-v1"
+LEGACY_FORMAT = "exposure-stage-1-journal-v1"
+FORMAT = "exposure-stage-2-journal-v1"
 LOGGER = logging.getLogger(__name__)
 
 
-def new_digest():
-    return hashlib.sha256(FORMAT.encode("ascii") + b"\0")
+def new_digest(state_format=FORMAT):
+    return hashlib.sha256(state_format.encode("ascii") + b"\0")
 
 
 def update_digest(digest, record):
@@ -27,64 +28,102 @@ def update_digest(digest, record):
     digest.update(b"\0")
 
 
-def apply_write(fleet, route, identifier, body, saved_upgrades=None):
+def apply_write(fleet, route, identifier, body, caller, saved_upgrades=None):
     try:
-        return fleet.write(route.operation, identifier, body, saved_upgrades)
+        return fleet.write(route.operation, identifier, body, caller, saved_upgrades)
     except RequestError as error:
         return error.response()
 
 
-def check_plan(fleet, body, upgrades):
-    require(len(upgrades) <= body["slots"], "Stored plan exceeds its slot count.")
+def check_plan(fleet, body, upgrades, legacy):
+    fields = ("deployment_id", "package", "version")
+    if not legacy:
+        fields += ("ecosystem",)
+    day = body["day"]
     seen = set()
+    slots = set()
     for upgrade in upgrades:
-        object_fields(upgrade, ("deployment_id", "package", "version"))
-        deployment_id, package, version = (upgrade[key] for key in ("deployment_id", "package", "version"))
+        object_fields(upgrade, fields)
+        ecosystem = validate_package(upgrade)
+        package = package_identity(upgrade)
+        version = upgrade["version"]
+        key = validate_version(ecosystem, version)
+        deployment_id = upgrade["deployment_id"]
+        matching(deployment_id, ID)
         deployment = fleet.deployments.get(deployment_id)
-        require(deployment is not None and body["day"] % 7 in deployment["windows"], "Invalid plan deployment.")
+        require(
+            deployment is not None and day % 7 in deployment["windows"]
+            and not fleet.is_frozen(deployment_id, day),
+            "Invalid plan deployment.",
+        )
         current = deployment["packages"].get(package)
         pair = deployment_id, package
         require(
-            pair not in seen and current is not None and version in fleet.releases.get(package, ())
-            and version_tuple(version) > version_tuple(current),
+            pair not in seen and current is not None and fleet.releases.get(package, {}).get(key) == version
+            and (*package, version) not in fleet.yanked and version_key(ecosystem, current) < key,
             "Invalid stored upgrade.",
         )
         seen.add(pair)
+        slots.add((*package, version, deployment_id) if ecosystem == "plain" else (*package, version))
+    require(len(slots) <= body["slots"], "Stored plan exceeds its slot count.")
 
 
-def replay_write(fleet, record, verify):
-    role, caller_id, key, path, body, status, response_text = record
+def legacy_view(value):
+    """Project reconstructed response records onto the stage 1 schema."""
+    if isinstance(value, dict):
+        return {key: legacy_view(item) for key, item in value.items() if key != "ecosystem"}
+    if isinstance(value, list):
+        return [legacy_view(item) for item in value]
+    return value
+
+
+def replay_write(fleet, record, verify, legacy):
+    role, caller_id, key, path, body, status, response_text = record[:7]
     caller = (role, caller_id)
     route, identifier = resolve("POST", path)
     if verify:
         require(route.writes and caller in fleet.tokens and role in route.roles, "Invalid journal caller.")
         require(isinstance(key, str) and 1 <= len(key) <= 200, "Invalid journal key.")
         require((caller, key) not in fleet.completed, "Repeated journal key.")
+        require(not legacy or route.operation not in ("yank", "freeze"), "Invalid stage 1 operation.")
         fleet.check_resource(route.resource, identifier, caller)
-        validate_operation(route.operation, body)
+        validate_operation(route.operation, body, legacy=legacy)
 
     saved_upgrades = None
     if route.operation == "plan" and status == 201:
         saved_upgrades = read_json(response_text)["plan"]["upgrades"]
         require(isinstance(saved_upgrades, list), "Invalid stored plan.")
         if verify:
-            check_plan(fleet, body, saved_upgrades)
-    actual_status, payload = apply_write(fleet, route, identifier, body, saved_upgrades)
+            check_plan(fleet, body, saved_upgrades, legacy)
+        if legacy:
+            saved_upgrades = [{**upgrade, "ecosystem": "plain"} for upgrade in saved_upgrades]
+    actual_status, payload = apply_write(fleet, route, identifier, body, caller, saved_upgrades)
     response = response_text.encode("ascii")
     if verify:
+        if legacy:
+            payload = legacy_view(payload)
         require(actual_status == status and encode(payload) == response, "Inconsistent journal response.")
     fleet.completed[(caller, key)] = (path, encode(body), status, response)
 
 
 def restore(records, verify=False):
     fleet = Fleet()
+    stage_two_seen = False
     for index, record in enumerate(records):
         if index == 0:
             if verify:
                 validate_reset(record)
             fleet = Fleet(record)
         else:
-            replay_write(fleet, record, verify)
+            legacy = len(record) == 8
+            if verify:
+                require(
+                    isinstance(record, list)
+                    and (len(record) == 7 or (legacy and record[7] == LEGACY_FORMAT and not stage_two_seen)),
+                    "Invalid journal record.",
+                )
+            stage_two_seen = stage_two_seen or not legacy
+            replay_write(fleet, record, verify, legacy)
     return fleet
 
 
@@ -172,16 +211,28 @@ def import_document(raw):
     try:
         document = read_json(raw)
         object_fields(document, ("format", "records", "checksum"))
-        require(document["format"] == FORMAT, "Unrecognized state format.")
+        state_format = document["format"]
+        require(state_format in (LEGACY_FORMAT, FORMAT), "Unrecognized state format.")
         require(isinstance(document["records"], list), "Invalid state journal.")
         checksum = document["checksum"]
         require(isinstance(checksum, str) and checksum.isascii(), "Invalid state checksum.")
-        records = [encode(record) for record in document["records"]]
-        digest = new_digest()
+        decoded = document["records"]
+        records = [encode(record) for record in decoded]
+        digest = new_digest(state_format)
         for record in records:
             update_digest(digest, record)
         require(hmac.compare_digest(digest.hexdigest(), checksum), "Invalid state checksum.")
-        fleet = restore(document["records"], verify=True)
+        if state_format == LEGACY_FORMAT:
+            require(
+                all(isinstance(record, list) and len(record) == 7 for record in decoded[1:]),
+                "Invalid stage 1 journal record.",
+            )
+            decoded = decoded[:1] + [[*record, LEGACY_FORMAT] for record in decoded[1:]]
+            records = [encode(record) for record in decoded]
+            digest = new_digest()
+            for record in records:
+                update_digest(digest, record)
+        fleet = restore(decoded, verify=True)
     except (RequestError, TypeError, ValueError, AttributeError, KeyError, RecursionError) as error:
         raise RequestError(422, "validation_failed", "Expected an exported exposure state document.") from error
     return records, digest, fleet

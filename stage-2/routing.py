@@ -16,6 +16,8 @@ class Route:
 READERS = ("ops", "team")
 STATIC_ROUTES = {
     ("POST", "/releases"): Route("release", ("feed",), writes=True),
+    ("POST", "/yanks"): Route("yank", ("feed",), writes=True),
+    ("POST", "/freezes"): Route("freeze", READERS, writes=True),
     ("POST", "/advisories"): Route("advisory", ("feed",), writes=True),
     ("POST", "/tokens"): Route("token", ("ops",), writes=True),
     ("POST", "/plans"): Route("plan", ("ops",), writes=True),

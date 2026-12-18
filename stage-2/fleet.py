@@ -1,9 +1,9 @@
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from urllib.parse import parse_qs
 
 from exposure_totals import ExposureTotals
 from planner import make_plan
-from validation import ID, RequestError, require, version_tuple
+from validation import ID, RequestError, package_identity, require, validate_ecosystem, version_key
 
 
 def missing(message):
@@ -32,12 +32,15 @@ class Fleet:
         self.token_history = set()
         self.deployments = {}
         self.releases = {}
+        self.yanked = set()
+        self.freezes = {}
         self.advisories = {}
         self.advisories_by_package = {}
         self.intervals = {}
         self.affected_versions = {}
         self.matching_by_version = {}
         self.exposures = {}
+        self.exposure_index = {}
         self.totals = ExposureTotals()
         self.plans = {}
         self.completed = {}
@@ -53,6 +56,7 @@ class Fleet:
                     **deployment, "packages": {}, "last_scan_day": None,
                 }
                 self.exposures[deployment_id] = {}
+                self.exposure_index[deployment_id] = {}
 
     def set_token(self, caller, token):
         if caller in self.tokens:
@@ -82,70 +86,104 @@ class Fleet:
         return {
             **deployment,
             "packages": [
-                {"package": package, "version": version}
-                for package, version in sorted(deployment["packages"].items())
+                {"ecosystem": ecosystem, "package": package, "version": version}
+                for (ecosystem, package), version in sorted(deployment["packages"].items())
             ],
         }
 
-    def affected(self, advisory_id, version):
+    def affected(self, advisory_id, key):
         versions = self.affected_versions[advisory_id]
-        if version not in versions:
-            key = version_tuple(version)
-            versions[version] = any(
-                (lower is None or lower <= key) and (upper is None or key < upper)
+        if key not in versions:
+            versions[key] = any(
+                (lower is None or not key < lower) and (upper is None or key < upper)
                 for lower, upper in self.intervals[advisory_id]
             )
-        return versions[version]
+        return versions[key]
 
-    def matching_advisories(self, package, version):
-        if version is None or package not in self.advisories_by_package:
+    def matching_advisories(self, package, key):
+        if key is None or package not in self.advisories_by_package:
             return frozenset()
         versions = self.matching_by_version.setdefault(package, {})
-        if version not in versions:
-            versions[version] = frozenset(
+        if key not in versions:
+            versions[key] = frozenset(
                 identifier for identifier in self.advisories_by_package[package]
-                if self.affected(identifier, version)
+                if self.affected(identifier, key)
             )
-        return versions[version]
+        return versions[key]
 
     def open_exposure(self, deployment_id, advisory_id, package, version, day):
         exposure = {
             "deployment_id": deployment_id,
             "advisory_id": advisory_id,
-            "package": package,
+            "ecosystem": package[0],
+            "package": package[1],
             "version": version,
             "opened_day": day,
             "fix_by": fix_by(day, self.advisories[advisory_id]["severity"]),
         }
         self.exposures[deployment_id][advisory_id] = exposure
+        self.exposure_index[deployment_id].setdefault(package[0], set()).add(advisory_id)
         self.totals.update(exposure, self.day, 1, self.deployments[deployment_id]["criticality"])
 
     def release(self, body):
-        versions = self.releases.setdefault(body["package"], {})
-        version = body["version"]
-        if version in versions:
+        package = package_identity(body)
+        versions = self.releases.setdefault(package, {})
+        key = version_key(package[0], body["version"])
+        if key in versions:
             conflict("already_released", "This version is already released.")
-        versions[version] = body["day"]
-        return 201, {"release": body}
+        versions[key] = body["version"]
+        return 201, {"release": {**body, "ecosystem": package[0]}}
+
+    def yank(self, body):
+        ecosystem, package = package_identity(body)
+        key = version_key(ecosystem, body["version"])
+        released = self.releases.get((ecosystem, package), {}).get(key)
+        if released is None:
+            conflict("unknown_release", "This version has not been released.")
+        target = ecosystem, package, released
+        if target in self.yanked:
+            conflict("already_yanked", "This release is already yanked.")
+        self.yanked.add(target)
+        return 200, {"yank": {**body, "ecosystem": ecosystem, "version": released}}
+
+    def freeze(self, body, caller):
+        identifier = body["deployment_id"]
+        self.check_resource("deployment", identifier, caller)
+        intervals = self.freezes.setdefault(identifier, [])
+        start, end = body["from"], body["until"]
+        left = bisect_left(intervals, (start,))
+        if left and intervals[left - 1][1] + 1 >= start:
+            left -= 1
+            start = intervals[left][0]
+        right = left
+        while right < len(intervals) and intervals[right][0] <= end + 1:
+            end = max(end, intervals[right][1])
+            right += 1
+        intervals[left:right] = [(start, end)]
+        return 201, {"freeze": body}
+
+    def is_frozen(self, identifier, day):
+        intervals = self.freezes.get(identifier, ())
+        index = bisect_right(intervals, day, key=lambda interval: interval[0])
+        return index > 0 and day <= intervals[index - 1][1]
 
     def publish(self, body):
-        advisory_id, package, day = body["advisory_id"], body["package"], body["day"]
+        advisory_id, package, day = body["advisory_id"], package_identity(body), body["day"]
         if advisory_id in self.advisories:
             conflict("already_exists", "This advisory already exists.")
         advisory = {key: value for key, value in body.items() if key != "day"}
-        advisory.update(published_day=day, exploited_day=None)
+        advisory.update(ecosystem=package[0], published_day=day, exploited_day=None)
         self.advisories[advisory_id] = advisory
         self.advisories_by_package.setdefault(package, []).append(advisory_id)
         self.matching_by_version.pop(package, None)
         self.intervals[advisory_id] = tuple(
-            (version_tuple(interval["introduced"]) if interval["introduced"] is not None else None,
-             version_tuple(interval["fixed"]) if interval["fixed"] is not None else None)
+            (version_key(package[0], interval["introduced"]), version_key(package[0], interval["fixed"]))
             for interval in advisory["ranges"]
         )
         self.affected_versions[advisory_id] = {}
         for deployment_id, deployment in self.deployments.items():
             version = deployment["packages"].get(package)
-            if version is not None and self.affected(advisory_id, version):
+            if version is not None and self.affected(advisory_id, version_key(package[0], version)):
                 self.open_exposure(deployment_id, advisory_id, package, version, day)
         return 201, {"advisory": advisory}
 
@@ -157,8 +195,9 @@ class Fleet:
         return 200, {"advisory": advisory}
 
     def scan(self, identifier, body):
-        packages = {entry["package"]: entry["version"] for entry in body["packages"]}
-        if any(version not in self.releases.get(package, ()) for package, version in packages.items()):
+        packages = {package_identity(entry): entry["version"] for entry in body["packages"]}
+        keys = {package: version_key(package[0], version) for package, version in packages.items()}
+        if any(key not in self.releases.get(package, ()) for package, key in keys.items()):
             conflict("unknown_release", "Every scanned version must be released.")
         deployment = self.deployments[identifier]
         previous = deployment["packages"]
@@ -167,10 +206,11 @@ class Fleet:
             version = packages.get(package)
             old_version = previous.get(package)
             if version != old_version:
-                before = self.matching_advisories(package, old_version)
-                after = self.matching_advisories(package, version)
+                before = self.matching_advisories(package, version_key(package[0], old_version))
+                after = self.matching_advisories(package, keys.get(package))
                 for advisory_id in before - after:
                     exposure = exposures.pop(advisory_id)
+                    self.exposure_index[identifier][package[0]].remove(advisory_id)
                     self.totals.update(exposure, self.day, -1, -deployment["criticality"])
                 for advisory_id in before & after:
                     exposures[advisory_id]["version"] = version
@@ -214,7 +254,7 @@ class Fleet:
                 identifier: {key: deployment[key] for key in ("criticality", "windows", "packages")}
                 for identifier, deployment in self.deployments.items()
             }
-            releases = {package: list(versions) for package, versions in self.releases.items()}
+            releases = {package: list(versions.values()) for package, versions in self.releases.items()}
             advisories = {
                 identifier: {key: value for key, value in advisory.items() if key != "advisory_id"}
                 for identifier, advisory in self.advisories.items()
@@ -224,19 +264,26 @@ class Fleet:
                 for open_exposures in self.exposures.values()
                 for exposure in open_exposures.values()
             ]
-            upgrades = make_plan(day, slots, deployments, releases, advisories, exposures)
+            frozen = {identifier for identifier in self.freezes if self.is_frozen(identifier, day)}
+            upgrades = make_plan(
+                day, slots, deployments, releases, advisories, exposures, yanked=self.yanked, frozen=frozen,
+            )
         else:
             upgrades = saved_upgrades
         plan = {"day": day, "slots": slots, "upgrades": upgrades}
         self.plans[day] = plan
         return 201, {"plan": plan}
 
-    def write(self, operation, identifier, body, saved_upgrades=None):
+    def write(self, operation, identifier, body, caller, saved_upgrades=None):
         day = body["day"]
         if day < self.day:
             conflict("stale_time", "The day precedes the highest accepted day.")
         if operation == "release":
             result = self.release(body)
+        elif operation == "yank":
+            result = self.yank(body)
+        elif operation == "freeze":
+            result = self.freeze(body, caller)
         elif operation == "advisory":
             result = self.publish(body)
         elif operation == "exploit_flag":
@@ -270,8 +317,11 @@ class Fleet:
                 if caller[0] == "ops" or deployment["team_id"] == caller[1]
             )
 
-        for name in ("limit", "after"):
+        for name in ("limit", "after", "ecosystem"):
             require(len(params.get(name, [])) <= 1, f"Provide at most one {name}.")
+        ecosystem = params.get("ecosystem", [None])[0]
+        if ecosystem is not None:
+            validate_ecosystem(ecosystem)
         limit_text = params.get("limit", ["100"])[0]
         require(limit_text.isascii() and limit_text.isdecimal(), "Invalid exposure page limit.")
         limit = int(limit_text)
@@ -288,12 +338,15 @@ class Fleet:
             if identifier < after_deployment:
                 continue
             exposures = self.exposures[identifier]
-            advisory_ids = sorted(exposures)
+            if ecosystem is None:
+                advisory_ids = sorted(exposures)
+            else:
+                advisory_ids = sorted(self.exposure_index[identifier].get(ecosystem, ()))
             start = bisect_right(advisory_ids, after_advisory) if identifier == after_deployment else 0
             for advisory_id in advisory_ids[start:]:
+                exposure = exposures[advisory_id]
                 if len(page) == limit:
                     return {"exposures": page, "has_more": True}
-                exposure = exposures[advisory_id]
                 page.append({
                     **exposure,
                     "exploited": self.advisories[advisory_id]["exploited_day"] is not None,

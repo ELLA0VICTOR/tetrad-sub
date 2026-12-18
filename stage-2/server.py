@@ -4,6 +4,7 @@ import socket
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 from journal import Journal, apply_write, export_document, import_document
 from routing import resolve, split_target
@@ -11,6 +12,7 @@ from validation import RequestError, encode, read_json, require, validate_operat
 
 
 LOGGER = logging.getLogger(__name__)
+DASHBOARD = Path(__file__).with_name("dashboard.html").read_bytes()
 
 
 class Service:
@@ -29,6 +31,8 @@ class Service:
         path, query = split_target(target)
         if method == "GET" and path == "/health":
             return 200, b'{"status":"ok"}'
+        if method == "GET" and path == "/dashboard":
+            return 200, DASHBOARD
         if method == "GET" and path == "/_test/export":
             with self.lock:
                 snapshot = self.journal.capture()
@@ -79,7 +83,7 @@ class Service:
                 raise RequestError(409, "idempotency_key_reuse", "This key belongs to a different request.")
             return status, response
 
-        status, payload = apply_write(fleet, route, identifier, body)
+        status, payload = apply_write(fleet, route, identifier, body, caller)
         response = encode(payload)
         self.journal.append([*caller, key, path, body, status, response.decode("ascii")])
         fleet.completed[(caller, key)] = (path, body_identity, status, response)
@@ -163,7 +167,10 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self.send_response(status)
             if status != 204:
-                self.send_header("Content-Type", "application/json")
+                if payload is DASHBOARD:
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                else:
+                    self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(payload)))
             if self.close_connection:
                 self.send_header("Connection", "close")

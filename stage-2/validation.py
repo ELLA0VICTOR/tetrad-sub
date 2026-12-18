@@ -1,5 +1,11 @@
 import json
 import re
+from functools import lru_cache
+
+from versions import ECOSYSTEMS, parse
+
+
+version_key = lru_cache(maxsize=8192)(parse)
 
 
 class RequestError(Exception):
@@ -47,8 +53,6 @@ def distinct(values):
 
 ID = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 PACKAGE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
-COMPONENT = r"(?:0|[1-9][0-9]{0,8})"
-VERSION = re.compile(rf"{COMPONENT}\.{COMPONENT}\.{COMPONENT}")
 
 
 def matching(value, pattern):
@@ -63,8 +67,26 @@ def windows(value):
     distinct(value)
 
 
-def version_tuple(text):
-    return tuple(map(int, text.split(".")))
+def package_identity(record):
+    return record.get("ecosystem", "plain"), record["package"]
+
+
+def validate_ecosystem(ecosystem):
+    require(ecosystem in ECOSYSTEMS, "Unknown ecosystem.")
+
+
+def validate_package(record):
+    ecosystem, package = package_identity(record)
+    validate_ecosystem(ecosystem)
+    matching(package, PACKAGE)
+    return ecosystem
+
+
+def validate_version(ecosystem, text):
+    require(isinstance(text, str) and len(text) <= 64, "Invalid version for the ecosystem.")
+    key = version_key(ecosystem, text)
+    require(key is not None, "Invalid version for the ecosystem.")
+    return key
 
 
 def validate_reset(body):
@@ -97,15 +119,15 @@ def validate_reset(body):
     distinct(deployment_ids)
 
 
-def validate_operation(operation, body):
-    if operation == "release":
-        object_fields(body, ("day", "package", "version"))
-        matching(body["package"], PACKAGE)
-        matching(body["version"], VERSION)
+def validate_operation(operation, body, *, legacy=False):
+    ecosystem_field = () if legacy else ("ecosystem",)
+    if operation in ("release", "yank"):
+        object_fields(body, ("day", "package", "version"), ecosystem_field)
+        validate_version(validate_package(body), body["version"])
     elif operation == "advisory":
-        object_fields(body, ("day", "advisory_id", "package", "ranges", "severity", "likelihood"))
+        object_fields(body, ("day", "advisory_id", "package", "ranges", "severity", "likelihood"), ecosystem_field)
         matching(body["advisory_id"], ID)
-        matching(body["package"], PACKAGE)
+        ecosystem = validate_package(body)
         integer(body["severity"], 0, 100)
         integer(body["likelihood"], 0, 1000)
         array(body["ranges"])
@@ -113,23 +135,18 @@ def validate_operation(operation, body):
         for interval in body["ranges"]:
             object_fields(interval, ("introduced", "fixed"))
             lower, upper = interval["introduced"], interval["fixed"]
-            for bound in (lower, upper):
-                if bound is not None:
-                    matching(bound, VERSION)
-            require(
-                lower is None or upper is None or version_tuple(lower) < version_tuple(upper),
-                "Introduced must precede fixed.",
-            )
+            lower_key = validate_version(ecosystem, lower) if lower is not None else None
+            upper_key = validate_version(ecosystem, upper) if upper is not None else None
+            require(lower_key is None or upper_key is None or lower_key < upper_key, "Introduced must precede fixed.")
     elif operation == "exploit_flag":
         object_fields(body, ("day",))
     elif operation == "scan":
         object_fields(body, ("day", "packages"))
         array(body["packages"])
         for entry in body["packages"]:
-            object_fields(entry, ("package", "version"))
-            matching(entry["package"], PACKAGE)
-            matching(entry["version"], VERSION)
-        distinct([entry["package"] for entry in body["packages"]])
+            object_fields(entry, ("package", "version"), ecosystem_field)
+            validate_version(validate_package(entry), entry["version"])
+        distinct([package_identity(entry) for entry in body["packages"]])
     elif operation == "change":
         object_fields(body, ("day",), ("criticality", "windows"))
         require(len(body) > 1, "Provide criticality or maintenance windows.")
@@ -148,6 +165,12 @@ def validate_operation(operation, body):
     elif operation == "plan":
         object_fields(body, ("day", "slots"))
         integer(body["slots"], 0, 1000)
+    elif operation == "freeze":
+        object_fields(body, ("day", "deployment_id", "from", "until"))
+        matching(body["deployment_id"], ID)
+        integer(body["day"], 0)
+        integer(body["from"], body["day"])
+        integer(body["until"], body["from"])
     else:
         raise ValueError(f"Unknown operation: {operation}")
     integer(body["day"], 0)
