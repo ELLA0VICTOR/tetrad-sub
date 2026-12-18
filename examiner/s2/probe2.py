@@ -167,8 +167,8 @@ def s_eco():
            scan("e1", 0, [("wren", "libz", "1.0.0"), ("wren", "libz", "1.1.0")]), 422,
            "validation_failed")
     r = scan("e1", 0, [("wren", "libz", "1.0.0"), (None, "libz", "1.0.0"),
-                       ("crane", "libz", "1.0")])
-    want = [{"ecosystem": "crane", "package": "libz", "version": "1.0"},
+                       ("crane", "libz", "1.0.0-0")])
+    want = [{"ecosystem": "crane", "package": "libz", "version": "1.0.0-0"},
             {"ecosystem": "plain", "package": "libz", "version": "1.0.0"},
             {"ecosystem": "wren", "package": "libz", "version": "1.0.0"}]
     check("N1/N4", "deployment runs libz in three ecosystems, ordered crane<plain<wren",
