@@ -141,7 +141,18 @@ def _crane(t):
 _P = {"plain": _plain, "wren": _wren, "heron": _heron, "crane": _crane}
 
 
+@functools.lru_cache(maxsize=200000)
+def _parse_cached(eco, text):
+    return _P[eco](text)
+
+
 def parse(eco, text):
+    if eco not in _P or not isinstance(text, str) or len(text) > 64:
+        return None
+    return _parse_cached(eco, text)
+
+
+def _parse_uncached(eco, text):
     if eco not in _P or not isinstance(text, str) or len(text) > 64:
         return None
     return _P[eco](text)

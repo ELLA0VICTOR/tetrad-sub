@@ -44,8 +44,10 @@ class Model:
             self.day = max(self.day, self._req_day)
         return True
 
-    def _recompute(self, day):
+    def _recompute(self, day, only=None):
         for dep, d in self.deps.items():
+            if only is not None and dep != only:
+                continue
             for aid, a in self.advs.items():
                 v = d["running"].get((a["eco"], a["package"]))
                 holds = v is not None and V.in_any(a["eco"], v, a["ranges"])
@@ -129,7 +131,7 @@ class Model:
         ok = self._status(r, 200)
         if ok is True:
             self.deps[dep]["running"] = dict(pk)
-            self._recompute(day)
+            self._recompute(day, only=dep)   # a scan changes only its own deployment
             got = r.json["deployment"]["packages"]
             want = [{"ecosystem": e, "package": p, "version": v}
                     for (e, p), v in sorted(pk.items())]
