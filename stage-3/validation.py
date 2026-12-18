@@ -24,10 +24,17 @@ def require(condition, message):
         raise RequestError(422, "validation_failed", message)
 
 
+@lru_cache(maxsize=64)
+def field_sets(required, optional):
+    needed = frozenset(required)
+    return needed, needed.union(optional)
+
+
 def object_fields(value, required, optional=()):
+    needed, allowed = field_sets(required, optional)
     require(
         isinstance(value, dict)
-        and set(required) <= value.keys() <= set(required) | set(optional),
+        and needed <= value.keys() <= allowed,
         "Object fields do not match the endpoint schema.",
     )
 
@@ -214,5 +221,5 @@ def read_json(raw):
         raise RequestError(422, "validation_failed", "Invalid JSON body.") from error
 
 
-def encode(value):
-    return json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("ascii")
+def encode(value, *, sort_keys=True):
+    return json.dumps(value, ensure_ascii=True, sort_keys=sort_keys, separators=(",", ":")).encode("ascii")

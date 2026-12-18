@@ -1,4 +1,7 @@
+from concurrent.futures import ProcessPoolExecutor
+from contextlib import nullcontext
 import logging
+from multiprocessing import get_context
 import os
 import socket
 import sys
@@ -16,9 +19,11 @@ DASHBOARD = Path(__file__).with_name("dashboard.html").read_bytes()
 
 
 class Service:
-    def __init__(self, state_path):
+    def __init__(self, state_path, planner=None):
         self.journal = Journal(state_path)
+        self.planner = planner
         self.lock = threading.Lock()
+        self.write_lock = threading.Lock()
 
     def handle(self, method, target, raw, authorization, keys):
         try:
@@ -41,16 +46,17 @@ class Service:
             return 200, export_document(*snapshot)
         if method == "POST" and path == "/_test/import":
             replacement = import_document(raw)
-            with self.lock:
+            with self.write_lock, self.lock:
                 self.journal.replace(*replacement)
             return 204, b""
         if method == "POST" and path == "/_test/reset":
             body = read_json(raw)
-            with self.lock:
+            with self.write_lock, self.lock:
                 self.journal.reset(body)
             return 204, b""
 
-        with self.lock:
+        write_guard = self.write_lock if method == "POST" else nullcontext()
+        with write_guard, self.lock:
             try:
                 status, payload = self.fleet_request(method, path, query, raw, authorization, keys)
             except RequestError as error:
@@ -59,7 +65,7 @@ class Service:
         # Reads and validation errors can also depend on earlier writes, for example
         # authentication against a token that just rotated. Wait for that prefix too.
         self.journal.wait_until_durable(through)
-        return status, payload if isinstance(payload, bytes) else encode(payload)
+        return status, payload if isinstance(payload, bytes) else encode(payload, sort_keys=False)
 
     def fleet_request(self, method, path, query, raw, authorization, keys):
         fleet = self.journal.fleet
@@ -83,7 +89,18 @@ class Service:
                 raise RequestError(409, "idempotency_key_reuse", "This key belongs to a different request.")
             return status, response
 
-        status, payload = apply_write(fleet, route, identifier, body, caller)
+        upgrades = None
+        if (route.operation == "plan" and body["slots"]
+                and body["day"] >= fleet.day and body["day"] not in fleet.plans):
+            # The write lock keeps planner inputs stable. Reads can proceed on
+            # the current state while the plan is being computed.
+            self.lock.release()
+            try:
+                upgrades = fleet.choose_upgrades(body["day"], body["slots"], self.planner)
+            finally:
+                self.lock.acquire()
+
+        status, payload = apply_write(fleet, route, identifier, body, caller, upgrades)
         response = encode(payload)
         self.journal.append([*caller, key, path, body, status, response.decode("ascii")])
         fleet.completed[(caller, key)] = (path, body_identity, status, response)
@@ -191,4 +208,9 @@ if __name__ == "__main__":
     sys.set_int_max_str_digits(0)
     state_path = os.environ.get("EXPOSURE_STATE_PATH", "/data/exposure.sqlite3")
     port = int(os.environ.get("PORT", "8080"))
-    Server(("", port), Service(state_path)).serve_forever()
+    # Give the planner its own interpreter so CPU-heavy plans and HTTP reads
+    # can use separate cores. Spawn before opening the listening socket.
+    with ProcessPoolExecutor(max_workers=1, mp_context=get_context("spawn"),
+                             initializer=sys.set_int_max_str_digits, initargs=(0,)) as planner:
+        planner.submit(os.getpid).result()
+        Server(("", port), Service(state_path, planner)).serve_forever()

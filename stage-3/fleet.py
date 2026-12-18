@@ -1,4 +1,5 @@
 from bisect import bisect_left, bisect_right
+from collections import OrderedDict
 from itertools import chain
 from urllib.parse import parse_qs
 
@@ -35,6 +36,7 @@ class Fleet:
         self.deployment_history = {}
         self.releases = {}
         self.requirements = {}
+        self.dependency_cache = OrderedDict()
         self.yanked = set()
         self.freezes = {}
         self.advisories = {}
@@ -127,20 +129,31 @@ class Fleet:
     def matching_advisories(self, package, key):
         if key is None or package not in self.advisories_by_package:
             return frozenset()
-        versions = self.matching_by_version.setdefault(package, {})
-        if key not in versions:
-            versions[key] = frozenset(
+        versions = self.matching_by_version.get(package)
+        if versions is None:
+            versions = self.matching_by_version[package] = {}
+        matches = versions.get(key)
+        if matches is None:
+            matches = versions[key] = frozenset(
                 identifier for identifier in self.advisories_by_package[package]
                 if self.affected(identifier, key)
             )
-        return versions[key]
+        return matches
 
-    def open_exposure(self, deployment_id, advisory_id, package, version, day):
-        exposure = self.exposure_record(deployment_id, advisory_id, package, version, day)
-        self.exposures[deployment_id][advisory_id] = exposure
-        self.exposure_index[deployment_id].setdefault(package[0], set()).add(advisory_id)
-        self.exposure_history[deployment_id].setdefault(advisory_id, []).append(day)
-        self.totals.update(exposure, self.day, 1, self.deployments[deployment_id]["criticality"])
+    def open_exposures(self, deployment_id, advisory_ids, package, version, day):
+        exposures = self.exposures[deployment_id]
+        history = self.exposure_history[deployment_id]
+        criticality = self.deployments[deployment_id]["criticality"]
+        self.exposure_index[deployment_id].setdefault(package[0], set()).update(advisory_ids)
+        for advisory_id in advisory_ids:
+            exposure = self.exposure_record(deployment_id, advisory_id, package, version, day)
+            exposures[advisory_id] = exposure
+            opens_and_closes = history.get(advisory_id)
+            if opens_and_closes is None:
+                history[advisory_id] = [day]
+            else:
+                opens_and_closes.append(day)
+            self.totals.update(exposure, self.day, 1, criticality)
 
     def exposure_record(self, deployment_id, advisory_id, package, version, day):
         return {
@@ -174,6 +187,16 @@ class Fleet:
         return 201, {"release": {**body, "ecosystem": package[0], "requires": requirements}}
 
     def dependency_sources(self, packages):
+        if not self.requirements:
+            return {package: [package[1]] for package in packages}
+        # A scan replaces its package map, and the requirements of a released
+        # version cannot change. Keep the map alive for as long as its key is cached.
+        key = id(packages)
+        cached = self.dependency_cache.get(key)
+        if cached is not None:
+            self.dependency_cache.move_to_end(key)
+            return cached[1]
+
         edges = {}
         required = set()
         for package, version in packages.items():
@@ -194,6 +217,9 @@ class Fleet:
                 reached.add(package)
                 sources[package].append(top[1])
                 pending.extend(edges.get(package, ()))
+        self.dependency_cache[key] = packages, sources
+        if len(self.dependency_cache) > 1024:
+            self.dependency_cache.popitem(last=False)
         return sources
 
     def yank(self, body):
@@ -246,7 +272,7 @@ class Fleet:
         for deployment_id, deployment in self.deployments.items():
             version = deployment["packages"].get(package)
             if version is not None and self.affected(advisory_id, version_key(package[0], version)):
-                self.open_exposure(deployment_id, advisory_id, package, version, day)
+                self.open_exposures(deployment_id, (advisory_id,), package, version, day)
         return 201, {"advisory": advisory}
 
     def mark_exploited(self, identifier, day):
@@ -264,23 +290,29 @@ class Fleet:
         deployment = self.deployments[identifier]
         previous = deployment["packages"]
         exposures = self.exposures[identifier]
+        history = self.exposure_history[identifier]
+        ecosystem_index = self.exposure_index[identifier]
+        day = body["day"]
         for package in previous.keys() | packages.keys():
             version = packages.get(package)
             old_version = previous.get(package)
             if version != old_version:
                 before = self.matching_advisories(package, version_key(package[0], old_version))
                 after = self.matching_advisories(package, keys.get(package))
-                for advisory_id in before - after:
-                    exposure = exposures.pop(advisory_id)
-                    self.exposure_index[identifier][package[0]].remove(advisory_id)
-                    self.exposure_history[identifier][advisory_id].append(body["day"])
-                    self.totals.update(exposure, self.day, -1, -deployment["criticality"])
+                closed = before - after
+                if closed:
+                    ecosystem_index[package[0]].difference_update(closed)
+                    for advisory_id in closed:
+                        exposure = exposures.pop(advisory_id)
+                        history[advisory_id].append(day)
+                        self.totals.update(exposure, self.day, -1, -deployment["criticality"])
                 for advisory_id in before & after:
                     exposures[advisory_id]["version"] = version
-                for advisory_id in after - before:
-                    self.open_exposure(identifier, advisory_id, package, version, body["day"])
-        deployment.update(packages=packages, last_scan_day=body["day"])
-        self.remember_deployment(identifier, body["day"])
+                opened = after - before
+                if opened:
+                    self.open_exposures(identifier, opened, package, version, day)
+        deployment.update(packages=packages, last_scan_day=day)
+        self.remember_deployment(identifier, day)
         return 200, {"deployment": self.deployment_view(identifier)}
 
     def change(self, identifier, body):
@@ -310,23 +342,37 @@ class Fleet:
         self.set_token(caller, token)
         return 200, {"token": {field: body[field], "day": body["day"]}}
 
+    def planner_inputs(self, day, slots):
+        frozen = {identifier for identifier in self.freezes if self.is_frozen(identifier, day)}
+        deployments = {
+            identifier: deployment for identifier, deployment in self.deployments.items()
+            if identifier not in frozen and day % 7 in deployment["windows"]
+        }
+        exposures = list(chain.from_iterable(
+            self.exposures[identifier].values() for identifier in deployments
+        ))
+        if not exposures:
+            return None
+        releases = {package: list(versions.values()) for package, versions in self.releases.items()}
+        return ((day, slots, deployments, releases, self.advisories, exposures),
+                {"yanked": self.yanked, "frozen": frozen, "requirements": self.requirements})
+
+    def choose_upgrades(self, day, slots, executor=None):
+        inputs = self.planner_inputs(day, slots)
+        if inputs is None:
+            return []
+        args, kwargs = inputs
+        if executor is not None:
+            return executor.submit(make_plan, *args, **kwargs).result()
+        return make_plan(*args, **kwargs)
+
     def plan(self, body, saved_upgrades=None):
         day, slots = body["day"], body["slots"]
         if day in self.plans:
             conflict("already_planned", "A plan already exists for this day.")
-        if saved_upgrades is not None:
-            upgrades = saved_upgrades
-        elif slots:
-            # The service holds its lock while the planner reads fleet state.
-            releases = {package: list(versions.values()) for package, versions in self.releases.items()}
-            exposures = list(chain.from_iterable(group.values() for group in self.exposures.values()))
-            frozen = {identifier for identifier in self.freezes if self.is_frozen(identifier, day)}
-            upgrades = make_plan(
-                day, slots, self.deployments, releases, self.advisories, exposures,
-                yanked=self.yanked, frozen=frozen, requirements=self.requirements,
-            )
-        else:
-            upgrades = []
+        upgrades = saved_upgrades
+        if upgrades is None:
+            upgrades = self.choose_upgrades(day, slots) if slots else []
         plan = {"day": day, "slots": slots, "upgrades": upgrades}
         self.plans[day] = plan
         return 201, {"plan": plan}
