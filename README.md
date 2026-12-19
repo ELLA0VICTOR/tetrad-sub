@@ -22,6 +22,6 @@ git clone https://github.com/ELLA0VICTOR/tetrad-sub /absolute/path/to/tetrad-sub
 python -m harness run --track exposure --repo /absolute/path/to/tetrad-sub --all --mode isolated --out /absolute/path/to/new-output-folder
 ```
 
-**Reuse and dependencies** The band started with an empty result repo apart from the mandates and wrote the service during the formal run. Stages 2–4 carry forward the previous formal stage. The Dockerfiles use `python:3.12-slim`, and the service uses Python's standard library and SQLite.
+**Reuse and dependencies** The formal run started from a fresh result repository that held only the mandates. Lead's Stage 1 handoffs allowed each seat to start from its own files from the team's practice run of the same Stage 1 task, re-verified at the new commits. Builder copied its practice service files, Objective its planner and evaluation files, and Examiner its checks ([room-1.json](room-1.json)). Stages 2–4 carry forward the previous formal stage. The Dockerfiles use `python:3.12-slim`, and the service uses Python's standard library and SQLite.
 
 **Code license** [MIT](LICENSE).

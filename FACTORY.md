@@ -11,7 +11,9 @@ Tetrad uses four seats so implementation, optimization, and acceptance have sepa
 | Objective | Codex | `gpt-6.2-sol` | `high` | Keeps the reference policy runnable and measures candidate improvements |
 | Examiner | Claude Code | `opus` (`claude-opus-5-5` in usage logs) | `medium` | Writes independent black-box checks and accepts or rejects exact commits |
 
-The seats were created with the BAND 0.6.3 CLI and ran as BAND-owned local runtimes in Ubuntu 24.04 under WSL 2, with Docker Desktop and Python 3.12. Create one owned seat per file in [mandates/](mandates/) and paste the full file as its owner instructions. Give the runtimes access to the result workspace, Git, the harness, and Docker. The Codex seats used separate local Codex homes and workspace allowances. Lead and Examiner shared Claude Pro. Agents committed with their own seat names as authors.
+The seats were created with the BAND 0.6.3 CLI and ran as BAND-owned local runtimes in Ubuntu 24.04 under WSL 2, with Docker Desktop and Python 3.12. Create one owned seat per file in [mandates/](mandates/) and paste the full file as its owner instructions. Give the runtimes access to the result workspace, Git, the harness, and Docker. The Codex seats used separate local Codex homes and workspace allowances. Lead and Examiner shared Claude Pro. Builder and Objective committed under their seat names in every stage, and Examiner did so in Stage 1. Examiner's Stage 2–4 commits carry the machine's default Git name; see [Commit authorship](#commit-authorship).
+
+The formal run started from a fresh result repository that held only the mandates. Lead's Stage 1 handoffs allowed each seat to start from its own files from the team's practice run of the same Stage 1 task, re-verified at the new commits. Builder copied its practice service files, Objective its planner and evaluation files, and Examiner its checks ([room-1.json](room-1.json)).
 
 ## How the seats work
 
@@ -82,6 +84,27 @@ The table covers the 50 simultaneous callers on the first plan request in each t
 | 1 | 14m 50s | 0.730 s | 0.721 s | 0.667 s | 0 | 50 |
 | 2 | 14m 24s | 0.629 s | 0.616 s | 0.572 s | 0 | 48 |
 | 3 | 14m 30s | 0.420 s | 0.415 s | 0.377 s | 0 | 0 |
+
+## Commit authorship
+
+In Stage 1 the Examiner seat committed with `user.name=examiner`. In Stages 2–4 it ran plain `git commit`, so its 12 commits picked up the machine's default Git name, "Victor". Each one was run by the Examiner seat in the room message listed below (a `tool_call` in that room's export). All 12 touch only `examiner/`. One message, `24d686dc`, made two commits in a single command.
+
+| Commit | Room export | Examiner message id | Time (UTC) |
+|---|---|---|---|
+| `26d885d` | [room-2.json](room-2.json) | `d95ae3d5-6d70-4458-be7a-66357d7cb216` | 2026-12-18 20:47:20 |
+| `1691392` | [room-2.json](room-2.json) | `24d686dc-3927-49ee-813f-b98d3b9c813c` | 2026-12-18 20:53:02 |
+| `8af3259` | [room-2.json](room-2.json) | `24d686dc-3927-49ee-813f-b98d3b9c813c` | 2026-12-18 20:53:02 |
+| `bee4efc` | [room-2.json](room-2.json) | `61ac395f-1b59-4cf4-9282-b2fc523341d4` | 2026-12-18 21:30:36 |
+| `473bc6d` | [room-2.json](room-2.json) | `14d68eef-a694-4eea-ae86-265e81f2981d` | 2026-12-18 22:00:57 |
+| `43326a4` | [room-3.json](room-3.json) | `b699dc42-f6eb-4a7e-9d6f-5d4566b596ef` | 2026-12-18 23:23:55 |
+| `ca5fdee` | [room-4.json](room-4.json) | `9d6a6f21-995f-4f5b-852d-f5095a8af105` | 2026-12-19 09:46:37 |
+| `7ad1f91` | [room-4.json](room-4.json) | `2a6ada1a-ce38-4258-abf3-df0459e4d463` | 2026-12-19 09:50:18 |
+| `3826787` | [room-4.json](room-4.json) | `cc1d2031-a1fb-460d-b04d-a2b5fc0c4640` | 2026-12-19 10:52:16 |
+| `cb94b3b` | [room-4.json](room-4.json) | `5a7a4767-86dc-4739-a83b-2e5b97899366` | 2026-12-19 10:54:16 |
+| `17af3d9` | [room-4.json](room-4.json) | `cf05c7ae-6272-4e53-859a-eadfe52b4ac0` | 2026-12-19 11:26:30 |
+| `8997801` | [room-4.json](room-4.json) | `cdd49e4e-004b-4317-9c31-bb2970a473a2` | 2026-12-19 12:05:09 |
+
+No human wrote or committed code in any stage folder. Victor's own commits add the mandates before the run and the submission documents, room exports and usage file after it. None of them touches `stage-1/` to `stage-4/`.
 
 ## Reuse
 
