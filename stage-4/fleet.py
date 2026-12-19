@@ -1,5 +1,5 @@
 from bisect import bisect_left, bisect_right
-from collections import OrderedDict
+from collections import defaultdict, OrderedDict
 from heapq import heappop, heappush
 from math import inf
 from urllib.parse import parse_qs
@@ -59,6 +59,10 @@ class Fleet:
         self.plans = {}
         self.completed = {}
         self.summary_cache = OrderedDict()
+        self.summary_days = []
+        self.summary_history = []
+        self.late_scans = []
+        self.late_flags = []
         self.sequence = 0
         self.day_starts = []
         self.history_floor = 0
@@ -463,6 +467,7 @@ class Fleet:
         minimum = max(self.upgrade_floor, self.day - 14) if operation == "scan" else self.day
         if day < minimum:
             conflict("stale_time", "The day precedes the highest accepted day.")
+        checkpoints = self.summary_checkpoints(day) if day > self.day else ()
         self.sequence += 1
         if operation == "release":
             result = self.release(body)
@@ -490,7 +495,15 @@ class Fleet:
             result = self.plan(body, saved_upgrades)
         else:
             raise ValueError(f"Unknown operation: {operation}")
+        affected_day = body.get("since", day)
+        receipt_day = max(day, self.day)
+        if affected_day < receipt_day:
+            backfills = self.late_scans if operation == "scan" else self.late_flags
+            backfills.append((self.sequence, affected_day, identifier))
         if day > self.day:
+            for summary in checkpoints:
+                self.summary_days.append(summary["day"])
+                self.summary_history.append(summary)
             self.day_starts.append((day, self.sequence))
             self.day = day
             self.totals.advance(day)
@@ -502,11 +515,43 @@ class Fleet:
                     self.update_accepted_totals(identifier, advisory_id, -1)
                     del active[advisory_id]
         if operation in ("scan", "advisory", "amendment", "withdrawal", "exploit_flag", "acceptance", "change"):
-            affected_day = body.get("since", day)
             for key in list(self.summary_cache):
                 if key[1] == inf and key[0] >= affected_day:
                     del self.summary_cache[key]
         return result
+
+    def summary_checkpoints(self, stop):
+        """Capture the view through the gap before the next day with a write."""
+        summary = self.current_summary(self.day)
+        checkpoints = [summary]
+        if stop == self.day + 1:
+            return checkpoints
+        changes = defaultdict(lambda: [0, 0])
+        for totals, sign in ((self.totals, 1), (self.accepted_totals, -1)):
+            for day, overdue, risk in totals.overdue_changes(self.day, stop, self.advisories):
+                changes[day][0] += sign * overdue
+                changes[day][1] += sign * risk
+        for until, identifier, advisory_id in self.acceptance_ends:
+            expiry = until + 1
+            if expiry >= stop or self.active_acceptances[identifier].get(advisory_id) != until:
+                continue
+            deadline = self.deadlines[identifier].get(advisory_id)
+            if deadline is None:
+                continue
+            advisory = self.advisories[advisory_id]
+            late = expiry > deadline
+            multiplier = 10 if advisory["exploited_day"] is not None else 1
+            weight = self.deployments[identifier]["criticality"] * advisory["severity"] * multiplier
+            changes[expiry][0] += late
+            changes[expiry][1] += weight * (5 if late else 1)
+            if expiry <= deadline and deadline + 1 < stop:
+                changes[deadline + 1][0] += 1
+                changes[deadline + 1][1] += 4 * weight
+        for day, (overdue, risk) in sorted(changes.items()):
+            summary = {**summary, "day": day, "overdue": summary["overdue"] + overdue,
+                       "risk": summary["risk"] + risk}
+            checkpoints.append(summary)
+        return checkpoints
 
     def query_day(self, params, name, lowest):
         values = params[name]
@@ -648,28 +693,60 @@ class Fleet:
         return summary
 
     def historic_summary(self, day, cutoff):
+        index = bisect_right(self.summary_days, day) - 1
+        summary = {**self.summary_history[index], "day": day}
+        first_later = bisect_right(self.day_starts, (day, inf))
+        baseline = self.day_starts[first_later][1] - 1
+        deployments = self.backfills_at(self.late_scans, day, baseline, cutoff)
+        flags = self.backfills_at(self.late_flags, day, baseline, cutoff)
         matching = {}
-        count = exploited_open = overdue = risk = 0
-        flags = {advisory_id for advisory_id in self.flagged_at if self.exploited(advisory_id, day, cutoff)}
-        for identifier, scans in self.scans.items():
-            _, packages, scan_index = scan_at(scans, day, cutoff)
-            exposures = self.historic_exposures(packages, None, day, matching)
-            count += len(exposures)
-            criticality = self.deployment_settings_at(identifier, day)["criticality"]
-            for advisory_id, (package, revision_index) in exposures.items():
-                exploited = advisory_id in flags
-                exploited_open += exploited
-                if self.accepted_until(identifier, advisory_id, day) is not None:
+        for identifier in deployments:
+            for bound, sign in ((baseline, -1), (cutoff, 1)):
+                scans = self.scans[identifier]
+                _, packages, scan_index = scan_at(scans, day, bound)
+                exposures = self.historic_exposures(packages, None, day, matching)
+                summary["open_exposures"] += sign * len(exposures)
+                criticality = self.deployment_settings_at(identifier, day)["criticality"]
+                for advisory_id, (package, revision_index) in exposures.items():
+                    exploited = self.exploited(advisory_id, day, bound)
+                    overdue, weight = self.historic_weight(
+                        identifier, advisory_id, package, scan_index, revision_index, day, bound, criticality)
+                    summary["exploited_open"] += sign * exploited
+                    summary["overdue"] += sign * overdue
+                    summary["risk"] += sign * weight * (10 if exploited else 1)
+        for advisory_id in flags:
+            package = package_identity(self.advisories[advisory_id])
+            revisions = self.revisions[advisory_id]
+            revision_index = index_at(revisions, (day, inf))
+            if revision_index < 0:
+                continue
+            intervals = revisions[revision_index][2]
+            for identifier in self.scans.keys() - deployments:
+                _, packages, scan_index = scan_at(self.scans[identifier], day, baseline)
+                if not contains(intervals, version_key(package[0], packages.get(package))):
                     continue
-                revisions = self.revisions[advisory_id]
-                severity = revisions[revision_index][1]
-                # No exposure could be overdue before the advisory's own deadline.
-                late = day > fix_by(revisions[0][0][0], severity) and day > fix_by(
-                    opening_day(scans, scan_index, revisions, revision_index, package, cutoff), severity)
-                overdue += late
-                risk += criticality * severity * (10 if exploited else 1) * (5 if late else 1)
-        return {"day": day, "open_exposures": count, "exploited_open": exploited_open,
-                "overdue": overdue, "risk": risk}
+                criticality = self.deployment_settings_at(identifier, day)["criticality"]
+                _, weight = self.historic_weight(
+                    identifier, advisory_id, package, scan_index, revision_index, day, baseline, criticality)
+                summary["exploited_open"] += 1
+                summary["risk"] += 9 * weight
+        return summary
+
+    @staticmethod
+    def backfills_at(events, day, baseline, cutoff):
+        start = bisect_right(events, baseline, key=lambda event: event[0])
+        stop = bisect_right(events, cutoff, key=lambda event: event[0])
+        return {identifier for _, affected_day, identifier in events[start:stop] if affected_day <= day}
+
+    def historic_weight(self, identifier, advisory_id, package, scan_index, revision_index, day, cutoff, criticality):
+        if self.accepted_until(identifier, advisory_id, day) is not None:
+            return False, 0
+        revisions = self.revisions[advisory_id]
+        severity = revisions[revision_index][1]
+        # No exposure could be overdue before the advisory's own deadline.
+        late = day > fix_by(revisions[0][0][0], severity) and day > fix_by(
+            opening_day(self.scans[identifier], scan_index, revisions, revision_index, package, cutoff), severity)
+        return late, criticality * severity * (5 if late else 1)
 
     def summary(self, day, cutoff=inf):
         key = day, cutoff

@@ -46,3 +46,15 @@ class ExposureTotals:
             risk += (open_criticality + 4 * late_criticality) * advisory["severity"] * (10 if exploited else 1)
         return {"day": day, "open_exposures": count, "overdue": overdue,
                 "exploited_open": exploited_open, "risk": risk}
+
+    def overdue_changes(self, start, stop, advisories):
+        for deadline, totals in self.by_deadline.items():
+            day = deadline + 1
+            if start < day < stop:
+                overdue = risk = 0
+                for advisory_id, (count, criticality) in totals.items():
+                    advisory = advisories[advisory_id]
+                    multiplier = 10 if advisory["exploited_day"] is not None else 1
+                    overdue += count
+                    risk += 4 * criticality * advisory["severity"] * multiplier
+                yield day, overdue, risk
