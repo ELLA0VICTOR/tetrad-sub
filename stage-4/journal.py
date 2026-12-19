@@ -117,7 +117,7 @@ def replay_write(fleet, record, verify, source_format):
         if legacy:
             payload = legacy_view(payload)
         require(actual_status == status and encode(payload) == response, "Inconsistent journal response.")
-    fleet.completed[(caller, key)] = (path, encode(body), status, response)
+    fleet.completed[(caller, key)] = (path, encode(body), status, response, 0)
 
 
 def restore(records, verify=False):
@@ -175,6 +175,7 @@ class Journal:
             self.enqueued += 1
             self.pending.append(encoded)
             self.ready.notify()
+            return self.enqueued
 
     def flush(self):
         while True:
@@ -195,6 +196,8 @@ class Journal:
                 self.durable.notify_all()
 
     def wait_until_durable(self, through):
+        if through <= self.persisted:
+            return
         with self.durable:
             self.durable.wait_for(lambda: self.persisted >= through)
 

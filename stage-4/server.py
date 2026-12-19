@@ -17,6 +17,16 @@ from validation import RequestError, encode, read_json, require, validate_operat
 
 LOGGER = logging.getLogger(__name__)
 DASHBOARD = Path(__file__).with_name("dashboard.html").read_bytes()
+OPS = ("ops", "")
+
+
+class PlanFlight:
+    def __init__(self, fleet, key, body_identity):
+        self.fleet = fleet
+        self.key = key
+        self.body_identity = body_identity
+        self.ready = threading.Event()
+        self.result = None
 
 
 class StateLock:
@@ -90,7 +100,7 @@ class Service:
         self.planner = planner
         self.lock = StateLock()
         self.mutations_ready = threading.Condition(self.lock)
-        self.planning = False
+        self.plan_flight = None
         self.planning_day = None
 
     def handle(self, method, target, raw, authorization, keys):
@@ -115,34 +125,83 @@ class Service:
         if method == "POST" and path == "/_test/import":
             replacement = import_document(raw)
             with self.mutations_ready:
-                self.mutations_ready.wait_for(lambda: not self.planning)
+                self.mutations_ready.wait_for(lambda: self.plan_flight is None)
                 self.journal.replace(*replacement)
             return 204, b""
         if method == "POST" and path == "/_test/reset":
             body = read_json(raw)
             with self.mutations_ready:
-                self.mutations_ready.wait_for(lambda: not self.planning)
+                self.mutations_ready.wait_for(lambda: self.plan_flight is None)
                 self.journal.reset(body)
             return 204, b""
 
         request = method, path, query, raw, authorization, keys
-        access = self.lock.priority() if method == "POST" else self.lock
-        with access:
-            result = None
-            while method == "POST" and self.planning:
-                if (path.startswith("/deployments/") and path.endswith("/scans")
-                        and self.scan_commutes_with_plan(path)):
-                    result = self.fleet_outcome(request, scan_through_day=self.planning_day)
-                    if result is not None:
-                        break
-                self.mutations_ready.wait()
+        is_plan = method == "POST" and path == "/plans"
+        while True:
+            result = self.plan_replay(raw, authorization, keys) if is_plan else None
             if result is None:
-                result = self.fleet_outcome(request)
+                result = self.locked_outcome(request, is_plan)
+            if not isinstance(result, PlanFlight):
+                break
+            # Same-key callers wait on this result without lining up for the
+            # mutation lock. If planning failed before recording a response,
+            # the next caller can try the write again through the normal path.
+            result.ready.wait()
+            if result.result is not None:
+                result = result.result
+                break
         status, payload, through = result
         # Reads and validation errors can also depend on earlier writes, for example
         # authentication against a token that just rotated. Wait for that prefix too.
         self.journal.wait_until_durable(through)
         return status, payload if isinstance(payload, bytes) else encode(payload)
+
+    def plan_replay(self, raw, authorization, keys):
+        if len(keys) != 1 or not 1 <= len(keys[0]) <= 200:
+            return None
+        fleet = self.journal.fleet
+        scheme, separator, token = authorization.partition(" ")
+        if not separator or scheme.lower() != "bearer" or fleet.callers.get(token) != OPS:
+            return None
+        key = keys[0]
+        flight = self.plan_flight
+        stored = fleet.completed.get((OPS, key))
+        if stored is not None:
+            path, body_identity, status, response, through = stored
+            if path != "/plans":
+                return None
+            replay = status, response, through
+        elif flight is not None and flight.fleet is fleet and flight.key == key:
+            body_identity = flight.body_identity
+            replay = flight
+        else:
+            return None
+        if raw != body_identity:
+            try:
+                body = read_json(raw)
+                validate_operation("plan", body)
+            except RequestError:
+                return None
+            if encode(body) != body_identity:
+                return None
+        return replay
+
+    def locked_outcome(self, request, is_plan):
+        method, path, _, raw, authorization, keys = request
+        access = self.lock.priority() if method == "POST" else self.lock
+        with access:
+            while method == "POST" and self.plan_flight is not None:
+                if is_plan:
+                    replay = self.plan_replay(raw, authorization, keys)
+                    if replay is not None:
+                        return replay
+                if (path.startswith("/deployments/") and path.endswith("/scans")
+                        and self.scan_commutes_with_plan(path)):
+                    result = self.fleet_outcome(request, scan_through_day=self.planning_day)
+                    if result is not None:
+                        return result
+                self.mutations_ready.wait()
+            return self.fleet_outcome(request)
 
     def scan_commutes_with_plan(self, path):
         day = self.planning_day
@@ -182,7 +241,7 @@ class Service:
         body_identity = encode(body)
         completed = fleet.completed.get((caller, key))
         if completed is not None:
-            old_path, old_body, status, response = completed
+            old_path, old_body, status, response, _ = completed
             if (path, body_identity) != (old_path, old_body):
                 raise RequestError(409, "idempotency_key_reuse", "This key belongs to a different request.")
             return status, response
@@ -193,7 +252,7 @@ class Service:
                 and body["day"] >= fleet.day and body["day"] not in fleet.plans):
             # Reads and scans of ineligible deployments may proceed. A scan
             # cannot advance the day or affect any input to the running plan.
-            self.planning = True
+            flight = self.plan_flight = PlanFlight(fleet, key, body_identity)
             if body["day"] == fleet.day:
                 self.planning_day = fleet.day
             try:
@@ -202,19 +261,22 @@ class Service:
                     upgrades = fleet.choose_upgrades(body["day"], body["slots"], self.planner)
                 finally:
                     self.lock.acquire(priority=True)
-                return self.complete_write(fleet, route, identifier, body, caller,
-                                           key, path, body_identity, upgrades)
+                status, response = self.complete_write(fleet, route, identifier, body, caller,
+                                                       key, path, body_identity, upgrades)
+                flight.result = status, response, self.journal.enqueued
+                return status, response
             finally:
-                self.planning = False
+                self.plan_flight = None
                 self.planning_day = None
+                flight.ready.set()
                 self.mutations_ready.notify_all()
         return self.complete_write(fleet, route, identifier, body, caller, key, path, body_identity)
 
     def complete_write(self, fleet, route, identifier, body, caller, key, path, body_identity, upgrades=None):
         status, payload = apply_write(fleet, route, identifier, body, caller, upgrades)
         response = encode(payload)
-        self.journal.append([*caller, key, path, body, status, response.decode("ascii")])
-        fleet.completed[(caller, key)] = (path, body_identity, status, response)
+        through = self.journal.append([*caller, key, path, body, status, response.decode("ascii")])
+        fleet.completed[(caller, key)] = (path, body_identity, status, response, through)
         return status, response
 
 
