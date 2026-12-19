@@ -6,7 +6,7 @@ from urllib.parse import parse_qs
 
 from exposure_totals import ExposureTotals
 from planner import make_plan
-from timeline import PackageHistory, contains, index_at, insert_scan, opening_day, scan_at
+from timeline import ScanView, contains, index_at, insert_scan, opening_day, scan_at
 from validation import ID, RequestError, package_identity, require, validate_ecosystem, version_key
 
 
@@ -37,7 +37,7 @@ class Fleet:
         self.deployments = {}
         self.deployment_history = {}
         self.scans = {}
-        self.package_histories = OrderedDict()
+        self.scan_views = OrderedDict()
         self.releases = {}
         self.requirements = {}
         self.dependency_cache = OrderedDict()
@@ -46,6 +46,7 @@ class Fleet:
         self.advisories = {}
         self.advisories_by_package = {}
         self.revisions = {}
+        self.package_revision_days = {}
         self.flagged_at = {}
         self.matching_by_version = {}
         # Per deployment, map each open advisory to its opening day.
@@ -62,8 +63,12 @@ class Fleet:
         self.summary_cache = OrderedDict()
         self.summary_days = []
         self.summary_history = []
-        self.late_scans = []
+        self.scan_corrections = {}
+        self.deferred_corrections = {}
+        self.replaying = False
         self.late_flags = []
+        self.flag_corrections = OrderedDict()
+        self.history_matches = OrderedDict()
         self.sequence = 0
         self.day_starts = []
         self.history_floor = 0
@@ -153,17 +158,19 @@ class Fleet:
             )
         return matches
 
-    def package_history(self, identifier, package, cutoff):
+    def scan_view(self, identifier, day, cutoff):
         scans = self.scans[identifier]
-        key = identifier, package, len(scans), cutoff
-        history = self.package_histories.get(key)
-        if history is None:
-            history = self.package_histories[key] = PackageHistory(scans, package, cutoff)
-            if len(self.package_histories) > 1024:
-                self.package_histories.popitem(last=False)
+        stop = index_at(scans, (day, inf)) + 1
+        events = [event for event in scans[:stop] if event[0][1] <= cutoff]
+        key = tuple(moment for moment, _ in events)
+        view = self.scan_views.get(key)
+        if view is None:
+            view = self.scan_views[key] = ScanView(events)
+            if len(self.scan_views) > 2048:
+                self.scan_views.popitem(last=False)
         else:
-            self.package_histories.move_to_end(key)
-        return history
+            self.scan_views.move_to_end(key)
+        return view
 
     def set_opening(self, deployment_id, advisory_id, package, opening, severity, old_severity=None):
         exposures = self.exposures[deployment_id]
@@ -295,6 +302,9 @@ class Fleet:
     def revise(self, identifier, package, day, advisory, old_severity):
         self.advisories[identifier] = advisory
         self.matching_by_version.pop(package, None)
+        revision_days = self.package_revision_days.setdefault(package, [])
+        if not revision_days or revision_days[-1] != day:
+            revision_days.append(day)
         intervals = () if advisory["withdrawn_day"] is not None else tuple(
             (version_key(package[0], interval["introduced"]), version_key(package[0], interval["fixed"]))
             for interval in advisory["ranges"]
@@ -351,12 +361,15 @@ class Fleet:
         previous = insert_scan(scans, (day, self.sequence), packages)
         latest_moment, latest_packages = scans[-1]
         deployment.update(packages=latest_packages, last_scan_day=latest_moment[0])
+        late_view = self.scan_view(identifier, self.day, inf) if day < self.day else None
+        changed_packages = set()
         for package in previous.keys() | packages.keys():
             version = packages.get(package)
             old_version = previous.get(package)
             if version == old_version:
                 continue
-            if day >= self.day:
+            changed_packages.add(package)
+            if late_view is None:
                 before = self.matching_advisories(package, version_key(package[0], old_version))
                 after = self.matching_advisories(package, keys.get(package))
                 for advisory_id in before ^ after:
@@ -365,13 +378,20 @@ class Fleet:
             else:
                 key = version_key(package[0], latest_packages.get(package))
                 current = self.matching_advisories(package, key)
+                history = late_view.history(package) if current else None
                 for advisory_id in current | self.matching_advisories(package, version_key(package[0], old_version)):
                     revisions = self.revisions[advisory_id]
                     opening = None
                     if advisory_id in current:
-                        history = self.package_history(identifier, package, inf)
                         opening = opening_day(history, self.day, revisions, len(revisions) - 1)
                     self.set_opening(identifier, advisory_id, package, opening, revisions[-1][1])
+        if day < self.day and changed_packages:
+            for covered_day in range(day, self.day):
+                correction = identifier, self.sequence, changed_packages
+                if self.replaying or covered_day in self.deferred_corrections:
+                    self.deferred_corrections.setdefault(covered_day, []).append(correction)
+                else:
+                    self.record_scan_correction(covered_day, *correction)
         return 200, {"deployment": self.deployment_view(identifier)}
 
     def accept(self, body, caller):
@@ -510,10 +530,8 @@ class Fleet:
         else:
             raise ValueError(f"Unknown operation: {operation}")
         affected_day = body.get("since", day)
-        receipt_day = max(day, self.day)
-        if affected_day < receipt_day:
-            backfills = self.late_scans if operation == "scan" else self.late_flags
-            backfills.append((self.sequence, affected_day, identifier))
+        if affected_day < day:
+            self.late_flags.append((self.sequence, affected_day, identifier))
         if day > self.day:
             for summary in checkpoints:
                 self.summary_days.append(summary["day"])
@@ -593,22 +611,29 @@ class Fleet:
         first_later = bisect_right(self.day_starts, (known, inf))
         return day, self.day_starts[first_later][1] - 1
 
-    def historic_exposures(self, packages, ecosystem, day, matching):
+    def historic_exposures(self, packages, ecosystem, day):
         exposures = {}
         for package, version in packages.items():
             if ecosystem is not None and package[0] != ecosystem:
                 continue
+            revision_days = self.package_revision_days.get(package)
+            if revision_days is None:
+                continue
             key = version_key(package[0], version)
-            cache_key = package, key
-            if cache_key not in matching:
+            # The result stays the same through a run of days without a revision.
+            cache_key = package, key, bisect_right(revision_days, day)
+            matches = self.history_matches.get(cache_key)
+            if matches is None:
                 matches = []
                 for advisory_id in self.advisories_by_package.get(package, ()):
                     revisions = self.revisions[advisory_id]
                     index = index_at(revisions, (day, inf))
                     if index >= 0 and contains(revisions[index][2], key):
                         matches.append((advisory_id, index))
-                matching[cache_key] = matches
-            exposures.update((advisory_id, (package, index)) for advisory_id, index in matching[cache_key])
+                self.history_matches[cache_key] = matches
+                if len(self.history_matches) > 65536:
+                    self.history_matches.popitem(last=False)
+            exposures.update((advisory_id, (package, index)) for advisory_id, index in matches)
         return exposures
 
     def list_exposures(self, query, caller):
@@ -645,14 +670,14 @@ class Fleet:
 
         day, cutoff = self.read_moment(params)
         historic = day != self.day or cutoff != inf
-        matching = {}
         page = []
         for identifier in identifiers:
             if identifier < after_deployment:
                 continue
             if historic:
-                _, packages = scan_at(self.scans[identifier], day, cutoff)
-                exposures = self.historic_exposures(packages, ecosystem, day, matching)
+                view = self.scan_view(identifier, day, cutoff)
+                packages = view.packages
+                exposures = self.historic_exposures(packages, ecosystem, day)
                 advisory_ids = sorted(exposures)
             else:
                 packages = self.deployments[identifier]["packages"]
@@ -672,8 +697,7 @@ class Fleet:
                 if historic:
                     package, revision_index = exposures[advisory_id]
                     revisions = self.revisions[advisory_id]
-                    history = self.package_history(identifier, package, cutoff)
-                    opened = opening_day(history, day, revisions, revision_index)
+                    opened = opening_day(view.history(package), day, revisions, revision_index)
                     severity = revisions[revision_index][1]
                 else:
                     package = package_identity(advisory)
@@ -712,47 +736,77 @@ class Fleet:
         summary = {**self.summary_history[index], "day": day}
         first_later = bisect_right(self.day_starts, (day, inf))
         baseline = self.day_starts[first_later][1] - 1
-        deployments = self.backfills_at(self.late_scans, day, baseline, cutoff)
-        flags = self.backfills_at(self.late_flags, day, baseline, cutoff)
-        matching = {}
-        for identifier in deployments:
-            for bound, sign in ((baseline, -1), (cutoff, 1)):
-                _, packages = scan_at(self.scans[identifier], day, bound)
-                exposures = self.historic_exposures(packages, None, day, matching)
-                summary["open_exposures"] += sign * len(exposures)
-                criticality = self.deployment_settings_at(identifier, day)["criticality"]
-                for advisory_id, (package, revision_index) in exposures.items():
-                    exploited = self.exploited(advisory_id, day, bound)
-                    overdue, weight = self.historic_weight(
-                        identifier, advisory_id, package, revision_index, day, bound, criticality)
-                    summary["exploited_open"] += sign * exploited
-                    summary["overdue"] += sign * overdue
-                    summary["risk"] += sign * weight * (10 if exploited else 1)
-        for advisory_id in flags:
-            package = package_identity(self.advisories[advisory_id])
-            revisions = self.revisions[advisory_id]
-            revision_index = index_at(revisions, (day, inf))
-            if revision_index < 0:
-                continue
-            intervals = revisions[revision_index][2]
-            for identifier in self.scans.keys() - deployments:
-                _, packages = scan_at(self.scans[identifier], day, baseline)
-                if not contains(intervals, version_key(package[0], packages.get(package))):
-                    continue
-                criticality = self.deployment_settings_at(identifier, day)["criticality"]
-                _, weight = self.historic_weight(
-                    identifier, advisory_id, package, revision_index, day, baseline, criticality)
-                summary["exploited_open"] += 1
-                summary["risk"] += 9 * weight
+        # Restore the derived index one closed day at a time after an import.
+        for correction_event in self.deferred_corrections.pop(day, ()):
+            self.record_scan_correction(day, *correction_event)
+        scans = self.scan_corrections.get(day, ())
+        correction = bisect_right(scans, cutoff, key=lambda entry: entry[0]) - 1
+        if correction >= 0:
+            _, count, overdue, exploited, risk = scans[correction]
+            summary["open_exposures"] += count
+            summary["overdue"] += overdue
+            summary["exploited_open"] += exploited
+            summary["risk"] += risk
+        start = bisect_right(self.late_flags, baseline, key=lambda entry: entry[0])
+        stop = bisect_right(self.late_flags, cutoff, key=lambda entry: entry[0])
+        for sequence, since, advisory_id in self.late_flags[start:stop]:
+            if since <= day:
+                count, risk = self.flag_correction(advisory_id, day, sequence)
+                summary["exploited_open"] += count
+                summary["risk"] += risk
         return summary
 
-    @staticmethod
-    def backfills_at(events, day, baseline, cutoff):
-        start = bisect_right(events, baseline, key=lambda event: event[0])
-        stop = bisect_right(events, cutoff, key=lambda event: event[0])
-        return {identifier for _, affected_day, identifier in events[start:stop] if affected_day <= day}
+    def record_scan_correction(self, day, identifier, sequence, changed_packages):
+        """Store a late scan's effect on a closed day, in receipt order."""
+        count = overdue = exploited = risk = 0
+        criticality = self.deployment_settings_at(identifier, day)["criticality"]
+        for cutoff, sign in ((sequence - 1, -1), (sequence, 1)):
+            view = self.scan_view(identifier, day, cutoff)
+            packages = view.packages
+            affected = {package: packages[package] for package in changed_packages & packages.keys()}
+            exposures = self.historic_exposures(affected, None, day)
+            count += sign * len(exposures)
+            for advisory_id, (package, revision_index) in exposures.items():
+                flagged = self.exploited(advisory_id, day, cutoff)
+                late, weight = self.historic_weight(identifier, advisory_id, package, revision_index,
+                                                    day, view, criticality)
+                overdue += sign * late
+                exploited += sign * flagged
+                risk += sign * weight * (10 if flagged else 1)
+        if count or overdue or exploited or risk:
+            corrections = self.scan_corrections.setdefault(day, [])
+            if corrections:
+                _, old_count, old_overdue, old_exploited, old_risk = corrections[-1]
+                count += old_count
+                overdue += old_overdue
+                exploited += old_exploited
+                risk += old_risk
+            corrections.append((sequence, count, overdue, exploited, risk))
 
-    def historic_weight(self, identifier, advisory_id, package, revision_index, day, cutoff, criticality):
+    def flag_correction(self, advisory_id, day, sequence):
+        key = advisory_id, day
+        cached = self.flag_corrections.get(key)
+        if cached is not None:
+            return cached
+        package = package_identity(self.advisories[advisory_id])
+        revisions = self.revisions[advisory_id]
+        revision_index = index_at(revisions, (day, inf))
+        intervals = revisions[revision_index][2]
+        count = risk = 0
+        for identifier in self.scans:
+            view = self.scan_view(identifier, day, sequence)
+            if contains(intervals, version_key(package[0], view.packages.get(package))):
+                criticality = self.deployment_settings_at(identifier, day)["criticality"]
+                _, weight = self.historic_weight(
+                    identifier, advisory_id, package, revision_index, day, view, criticality)
+                count += 1
+                risk += 9 * weight
+        self.flag_corrections[key] = count, risk
+        if len(self.flag_corrections) > 4096:
+            self.flag_corrections.popitem(last=False)
+        return count, risk
+
+    def historic_weight(self, identifier, advisory_id, package, revision_index, day, view, criticality):
         if self.accepted_until(identifier, advisory_id, day) is not None:
             return False, 0
         revisions = self.revisions[advisory_id]
@@ -760,7 +814,7 @@ class Fleet:
         # No exposure could be overdue before the advisory's own deadline.
         late = False
         if day > fix_by(revisions[0][0][0], severity):
-            history = self.package_history(identifier, package, cutoff)
+            history = view.history(package)
             late = day > fix_by(opening_day(history, day, revisions, revision_index), severity)
         return late, criticality * severity * (5 if late else 1)
 

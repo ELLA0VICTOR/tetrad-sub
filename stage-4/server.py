@@ -1,6 +1,7 @@
 from collections import deque
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from contextlib import contextmanager
+import gc
 import logging
 from multiprocessing import get_context
 import os
@@ -10,7 +11,9 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from journal import Journal, apply_write, export_document, import_document
+from journal import (
+    Journal, PlanResponse, apply_write, export_document, import_document, prepare_plan_response,
+)
 from routing import resolve, split_target
 from validation import RequestError, encode, read_json, require, validate_operation
 
@@ -275,6 +278,8 @@ class Service:
     def complete_write(self, fleet, route, identifier, body, caller, key, path, body_identity, upgrades=None):
         status, payload = apply_write(fleet, route, identifier, body, caller, upgrades)
         response = encode(payload)
+        if route.operation == "plan" and status == 201:
+            response = prepare_plan_response(response)
         through = self.journal.append([*caller, key, path, body, status, response.decode("ascii")])
         fleet.completed[(caller, key)] = (path, body_identity, status, response, through)
         return status, response
@@ -352,6 +357,25 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("Incomplete HTTP body")
         return raw
 
+    def accepts_gzip(self):
+        # Explicit gzip preferences take precedence over a wildcard preference.
+        accepted = {}
+        for header in self.headers.get_all("Accept-Encoding", ()):
+            for item in header.split(","):
+                coding, _, quality = item.strip().lower().partition(";")
+                if coding.strip() not in ("gzip", "*"):
+                    continue
+                if quality:
+                    name, _, value = quality.strip().partition("=")
+                    try:
+                        weight = float(value) if name == "q" else 0
+                    except ValueError:
+                        weight = 0
+                else:
+                    weight = 1
+                accepted[coding.strip()] = 0 < weight <= 1
+        return accepted.get("gzip", accepted.get("*", False))
+
     def serve(self):
         try:
             raw = self.request_body()
@@ -377,6 +401,11 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_header("Content-Type", "text/html; charset=utf-8")
                 else:
                     self.send_header("Content-Type", "application/json")
+                if isinstance(payload, PlanResponse):
+                    self.send_header("Vary", "Accept-Encoding")
+                    if self.accepts_gzip():
+                        self.send_header("Content-Encoding", "gzip")
+                        payload = payload.gzip
                 self.send_header("Content-Length", str(len(payload)))
             if self.close_connection:
                 self.send_header("Connection", "close")
@@ -396,6 +425,8 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     sys.set_int_max_str_digits(0)
     sys.setswitchinterval(0.001)
+    # Exposure pages allocate many short-lived containers around retained history.
+    gc.set_threshold(7_000, 10, 10)
     state_path = os.environ.get("EXPOSURE_STATE_PATH", "/data/exposure.sqlite3")
     port = int(os.environ.get("PORT", "8080"))
     # Give the planner its own interpreter so CPU-heavy plans and HTTP reads

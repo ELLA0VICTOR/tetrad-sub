@@ -35,16 +35,27 @@ def contains(intervals, key):
 
 
 class PackageHistory:
-    def __init__(self, scans, package, cutoff):
+    def __init__(self, scans, package):
         self.versions = []
         previous = None
         for moment, packages in scans:
-            if moment[1] > cutoff:
-                continue
             key = version_key(package[0], packages.get(package))
             if key != previous:
                 self.versions.append((moment, key))
                 previous = key
+
+
+class ScanView:
+    def __init__(self, events):
+        self.events = events
+        self.packages = events[-1][1] if events else {}
+        self.histories = {}
+
+    def history(self, package):
+        history = self.histories.get(package)
+        if history is None:
+            history = self.histories[package] = PackageHistory(self.events, package)
+        return history
 
 
 @lru_cache(maxsize=4096)

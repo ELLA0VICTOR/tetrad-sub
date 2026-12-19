@@ -1,3 +1,4 @@
+import gzip
 import hashlib
 import hmac
 import logging
@@ -20,6 +21,19 @@ STAGE_THREE_FORMAT = "exposure-stage-3-journal-v1"
 FORMAT = "exposure-stage-4-journal-v1"
 FORMATS = (LEGACY_FORMAT, STAGE_TWO_FORMAT, STAGE_THREE_FORMAT, FORMAT)
 LOGGER = logging.getLogger(__name__)
+
+
+class PlanResponse(bytes):
+    """The original JSON bytes and, for a large plan, its gzip representation."""
+
+    def __new__(cls, response):
+        body = super().__new__(cls, response)
+        body.gzip = gzip.compress(response, compresslevel=1, mtime=0)
+        return body
+
+
+def prepare_plan_response(response):
+    return PlanResponse(response) if len(response) >= 65_536 else response
 
 
 def new_digest(state_format=FORMAT):
@@ -117,6 +131,8 @@ def replay_write(fleet, record, verify, source_format):
         if legacy:
             payload = legacy_view(payload)
         require(actual_status == status and encode(payload) == response, "Inconsistent journal response.")
+    if source_format == FORMAT and route.operation == "plan" and status == 201:
+        response = prepare_plan_response(response)
     fleet.completed[(caller, key)] = (path, encode(body), status, response, 0)
 
 
@@ -128,6 +144,7 @@ def restore(records, verify=False):
             if verify:
                 validate_reset(record)
             fleet = Fleet(record)
+            fleet.replaying = True
         else:
             if verify:
                 require(
@@ -145,6 +162,7 @@ def restore(records, verify=False):
                 fleet.history_floor = fleet.day
             if source_format != FORMAT:
                 fleet.upgrade_floor = fleet.day
+    fleet.replaying = False
     return fleet
 
 
