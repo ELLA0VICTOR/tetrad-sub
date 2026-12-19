@@ -1,0 +1,154 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1480 580" width="1480" height="580" font-family="Inter, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <defs>
+    <pattern id="dots" width="20" height="20" patternUnits="userSpaceOnUse">
+      <circle cx="1" cy="1" r="1" fill="#d6d6dc"/>
+    </pattern>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#9a9aa6"/>
+    </marker>
+    <marker id="arrRed" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#d9534f"/>
+    </marker>
+    <filter id="sh" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#000" flood-opacity="0.10"/>
+    </filter>
+  </defs>
+
+  <!-- canvas -->
+  <rect x="0.5" y="0.5" width="1479" height="579" rx="14" fill="#f5f5f7" stroke="#e1e1e6"/>
+  <rect x="0.5" y="0.5" width="1479" height="579" rx="14" fill="url(#dots)"/>
+  <text x="28" y="40" font-size="15" font-weight="700" fill="#33333d">Tetrad · one stage room</text>
+  <text x="28" y="60" font-size="12" fill="#7a7a86">Repeated for stages 1 → 4, each in a fresh BAND room</text>
+
+  <!-- ============ edges ============ -->
+  <g fill="none" stroke="#9a9aa6" stroke-width="2">
+    <!-- dispatch -> lead -->
+    <path d="M140,250 L246,250" marker-end="url(#arr)"/>
+    <!-- lead -> builder / objective -->
+    <path d="M350,250 C410,250 410,140 466,140" marker-end="url(#arr)"/>
+    <path d="M350,250 C410,250 410,360 466,360" marker-end="url(#arr)"/>
+    <!-- builder / objective -> examiner -->
+    <path d="M570,140 C630,140 630,250 686,250" marker-end="url(#arr)"/>
+    <path d="M570,360 C630,360 630,250 686,250" marker-end="url(#arr)"/>
+    <!-- examiner -> verdict -->
+    <path d="M790,250 L886,250" marker-end="url(#arr)"/>
+    <!-- verdict true -> report -->
+    <path d="M990,236 C1030,236 1040,250 1086,250" marker-end="url(#arr)"/>
+    <!-- report -> freeze -->
+    <path d="M1190,250 L1286,250" marker-end="url(#arr)"/>
+    <!-- freeze -> next -->
+    <path d="M1338,356 L1338,406" stroke-dasharray="6 6" marker-end="url(#arr)"/>
+  </g>
+  <!-- rejection loop -->
+  <path d="M990,264 C1040,264 1046,515 970,515 L250,515 C190,515 196,250 246,250" fill="none" stroke="#d9534f" stroke-width="2" stroke-dasharray="7 5" marker-end="url(#arrRed)"/>
+
+  <!-- ports -->
+  <g fill="#ffffff" stroke="#9a9aa6" stroke-width="2">
+    <circle cx="140" cy="250" r="5"/>
+    <circle cx="350" cy="250" r="5"/>
+    <circle cx="570" cy="140" r="5"/><circle cx="570" cy="360" r="5"/>
+    <circle cx="790" cy="250" r="5"/>
+    <circle cx="990" cy="236" r="5"/>
+    <circle cx="1190" cy="250" r="5"/>
+  </g>
+  <circle cx="990" cy="264" r="5" fill="#fff" stroke="#d9534f" stroke-width="2"/>
+
+  <!-- edge labels -->
+  <g font-size="11.5" fill="#55555f">
+    <rect x="152" y="222" width="82" height="20" rx="10" fill="#fff" stroke="#e1e1e6"/>
+    <text x="193" y="236" text-anchor="middle">full spec</text>
+    <rect x="796" y="222" width="84" height="20" rx="10" fill="#fff" stroke="#e1e1e6"/>
+    <text x="838" y="236" text-anchor="middle">per req. ID</text>
+    <text x="1000" y="226" font-size="11" fill="#2e9e5b" font-weight="700">accept</text>
+    <text x="1000" y="284" font-size="11" fill="#d9534f" font-weight="700">reject</text>
+    <rect x="432" y="503" width="430" height="24" rx="12" fill="#fff" stroke="#f0c4c2"/>
+    <text x="647" y="519" text-anchor="middle" fill="#b0413e">failing input + requirement ID + commit → Lead routes the fix back</text>
+  </g>
+
+  <!-- ============ nodes ============ -->
+  <!-- trigger: dispatch (n8n-style rounded left edge) -->
+  <g filter="url(#sh)">
+    <path d="M86,198 L132,198 Q140,198 140,206 L140,294 Q140,302 132,302 L86,302 A52,52 0 0 1 86,198 z" fill="#fff" stroke="#c9c9d1" stroke-width="1.5"/>
+  </g>
+  <path d="M96,222 L80,254 L92,254 L86,280 L106,244 L94,244 L102,222 z" fill="#ff6d5a"/>
+  <text x="88" y="326" text-anchor="middle" font-size="15" font-weight="700" fill="#22222a">Dispatch</text>
+  <text x="88" y="344" text-anchor="middle" font-size="12" fill="#7a7a86">one human message</text>
+  <text x="88" y="360" text-anchor="middle" font-size="12" fill="#7a7a86">per stage</text>
+
+  <!-- Lead -->
+  <g filter="url(#sh)"><rect x="246" y="198" width="104" height="104" rx="14" fill="#fff" stroke="#c9c9d1" stroke-width="1.5"/></g>
+  <circle cx="298" cy="250" r="26" fill="#d97757"/>
+  <text x="298" y="258" text-anchor="middle" font-size="22" font-weight="700" fill="#fff">L</text>
+  <text x="298" y="326" text-anchor="middle" font-size="15" font-weight="700" fill="#22222a">Lead</text>
+  <text x="298" y="344" text-anchor="middle" font-size="12" fill="#7a7a86">Claude Code · opus</text>
+  <text x="298" y="360" text-anchor="middle" font-size="12" fill="#7a7a86">numbered requirements</text>
+  <text x="298" y="376" text-anchor="middle" font-size="12" fill="#7a7a86">writes no code</text>
+
+  <!-- Builder -->
+  <g filter="url(#sh)"><rect x="466" y="88" width="104" height="104" rx="14" fill="#fff" stroke="#c9c9d1" stroke-width="1.5"/></g>
+  <circle cx="518" cy="140" r="26" fill="#1f1f24"/>
+  <text x="518" y="148" text-anchor="middle" font-size="22" font-weight="700" fill="#fff">B</text>
+  <text x="518" y="216" text-anchor="middle" font-size="15" font-weight="700" fill="#22222a">Builder</text>
+  <text x="518" y="234" text-anchor="middle" font-size="12" fill="#7a7a86">Codex · gpt-6.2-sol</text>
+  <text x="518" y="250" text-anchor="middle" font-size="12" fill="#7a7a86">service, Dockerfile, RUN.md</text>
+
+  <!-- Objective -->
+  <g filter="url(#sh)"><rect x="466" y="308" width="104" height="104" rx="14" fill="#fff" stroke="#c9c9d1" stroke-width="1.5"/></g>
+  <circle cx="518" cy="360" r="26" fill="#1f1f24"/>
+  <text x="518" y="368" text-anchor="middle" font-size="22" font-weight="700" fill="#fff">O</text>
+  <text x="518" y="436" text-anchor="middle" font-size="15" font-weight="700" fill="#22222a">Objective</text>
+  <text x="518" y="454" text-anchor="middle" font-size="12" fill="#7a7a86">Codex · gpt-6.2-sol</text>
+  <text x="518" y="470" text-anchor="middle" font-size="12" fill="#7a7a86">planner vs starting policy</text>
+
+  <!-- Examiner -->
+  <g filter="url(#sh)"><rect x="686" y="198" width="104" height="104" rx="14" fill="#fff" stroke="#c9c9d1" stroke-width="1.5"/></g>
+  <circle cx="738" cy="250" r="26" fill="#d97757"/>
+  <text x="738" y="258" text-anchor="middle" font-size="22" font-weight="700" fill="#fff">E</text>
+  <text x="738" y="326" text-anchor="middle" font-size="15" font-weight="700" fill="#22222a">Examiner</text>
+  <text x="738" y="344" text-anchor="middle" font-size="12" fill="#7a7a86">Claude Code · opus</text>
+  <text x="738" y="360" text-anchor="middle" font-size="12" fill="#7a7a86">clean clone of exact commit</text>
+  <text x="738" y="376" text-anchor="middle" font-size="12" fill="#7a7a86">black-box checks from spec</text>
+
+  <!-- Verdict (IF) -->
+  <g filter="url(#sh)"><rect x="886" y="198" width="104" height="104" rx="14" fill="#fff" stroke="#c9c9d1" stroke-width="1.5"/></g>
+  <g fill="none" stroke="#2e9e5b" stroke-width="4" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M912,250 L934,250 L958,228 L968,228"/>
+    <path d="M934,250 L958,272 L968,272"/>
+  </g>
+  <text x="938" y="326" text-anchor="middle" font-size="15" font-weight="700" fill="#22222a">Verdict</text>
+  <text x="938" y="344" text-anchor="middle" font-size="12" fill="#7a7a86">accept or reject</text>
+  <text x="938" y="360" text-anchor="middle" font-size="12" fill="#7a7a86">a full commit ID</text>
+
+  <!-- Final report -->
+  <g filter="url(#sh)"><rect x="1086" y="198" width="104" height="104" rx="14" fill="#fff" stroke="#c9c9d1" stroke-width="1.5"/></g>
+  <g fill="none" stroke="#d97757" stroke-width="3.5" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M1122,222 L1150,222 L1162,234 L1162,278 L1122,278 z"/>
+    <path d="M1131,242 L1153,242 M1131,252 L1153,252 M1131,262 L1146,262"/>
+  </g>
+  <text x="1138" y="326" text-anchor="middle" font-size="15" font-weight="700" fill="#22222a">Final report</text>
+  <text x="1138" y="344" text-anchor="middle" font-size="12" fill="#7a7a86">Lead · acceptance ledger</text>
+
+  <!-- Freeze + export -->
+  <g filter="url(#sh)"><rect x="1286" y="198" width="104" height="104" rx="14" fill="#fff" stroke="#c9c9d1" stroke-width="1.5"/></g>
+  <g fill="none" stroke="#4a6cf7" stroke-width="3.5" stroke-linejoin="round" stroke-linecap="round">
+    <rect x="1318" y="242" width="40" height="34" rx="5"/>
+    <path d="M1326,242 L1326,232 A12,12 0 0 1 1350,232 L1350,242"/>
+  </g>
+  <text x="1338" y="326" text-anchor="middle" font-size="15" font-weight="700" fill="#22222a">Freeze stage-N/</text>
+  <text x="1338" y="344" text-anchor="middle" font-size="12" fill="#7a7a86">export room-N.json</text>
+
+  <!-- Next stage -->
+  <g filter="url(#sh)"><rect x="1286" y="408" width="104" height="104" rx="14" fill="#fff" stroke="#c9c9d1" stroke-width="1.5"/></g>
+  <g fill="none" stroke="#7a7a86" stroke-width="4" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M1316,460 L1360,460 M1344,444 L1360,460 L1344,476"/>
+  </g>
+  <text x="1338" y="534" text-anchor="middle" font-size="15" font-weight="700" fill="#22222a">Next stage</text>
+  <text x="1338" y="552" text-anchor="middle" font-size="12" fill="#7a7a86">fresh room, new dispatch</text>
+
+  <!-- legend -->
+  <g font-size="12" fill="#55555f">
+    <circle cx="1060" cy="40" r="7" fill="#d97757"/><text x="1073" y="44">Claude Code seat</text>
+    <circle cx="1200" cy="40" r="7" fill="#1f1f24"/><text x="1213" y="44">Codex seat</text>
+    <path d="M1306,40 L1336,40" stroke="#d9534f" stroke-width="2" stroke-dasharray="7 5"/><text x="1344" y="44">rejection</text>
+  </g>
+</svg>

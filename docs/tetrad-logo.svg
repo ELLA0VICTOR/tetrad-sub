@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 600" width="600" height="600">
+  <title>Tetrad</title>
+  <!-- Four seats turning around one exact commit. -->
+  <g fill="#111111">
+    <rect x="0" y="0" width="388" height="188"/>
+    <rect x="412" y="0" width="188" height="388"/>
+    <rect x="212" y="412" width="388" height="188"/>
+    <rect x="0" y="212" width="188" height="388"/>
+    <rect x="244" y="244" width="112" height="112"/>
+  </g>
+</svg>
