@@ -1,0 +1,24 @@
+{
+  "workspace": "/home/kolev/df",
+  "sessions": 12,
+  "models": {
+    "claude-opus-5-5": {
+      "input": 888,
+      "cache_write": 1143768,
+      "cache_read": 55290362,
+      "output": 300548,
+      "first": "2026-12-18T17:08:59.273Z",
+      "last": "2026-12-18T23:34:23.398Z",
+      "sessions": 6
+    },
+    "gpt-6.2-sol": {
+      "input": 1077354,
+      "cache_write": 0,
+      "cache_read": 123557990,
+      "output": 342897,
+      "first": "2026-12-18T17:10:25.786Z",
+      "last": "2026-12-18T23:59:51.770Z",
+      "sessions": 6
+    }
+  }
+}
