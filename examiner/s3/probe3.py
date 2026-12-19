@@ -455,6 +455,14 @@ def sec_fuzz():
             pp = {"day": d, "slots": slots, "upgrades": [
                 {"deployment_id": x, "ecosystem": e, "package": p, "version": v}
                 for x, e, p, v in pol]}
+            if ARGS.policy:
+                got_set = {(u["deployment_id"], u["ecosystem"], u["package"],
+                            st.released_as(u["ecosystem"], u["package"], u["version"]))
+                           for u in r.json["plan"]["upgrades"]}
+                if got_set != set(pol):
+                    policy_diff += 1
+                    print(f"POLICYDIFF round {rnd} day {d} slots {slots}: service-only "
+                          f"{sorted(got_set - set(pol))} examiner-only {sorted(set(pol) - got_set)}")
             pprobs = oracle_plan3(pp, d, slots, st)
             if pprobs:
                 policy_diff += 1
@@ -829,6 +837,8 @@ def main():
     ap.add_argument("--restart-cmd")
     ap.add_argument("--seed", type=int, default=3303)
     ap.add_argument("--rounds", type=int, default=12)
+    ap.add_argument("--policy", action="store_true",
+                    help="T20: compare each fuzz plan with the examiner starting policy")
     ARGS = ap.parse_args()
     A = Api(ARGS.base)
     only = set(ARGS.only.split(",")) if ARGS.only else None
