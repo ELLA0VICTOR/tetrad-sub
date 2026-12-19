@@ -21,9 +21,9 @@ def scan_at(events, day, cutoff):
     while index >= 0:
         moment, packages = events[index]
         if moment[1] <= cutoff:
-            return moment[0], packages, index
+            return moment[0], packages
         index -= 1
-    return None, {}, -1
+    return None, {}
 
 
 @lru_cache(maxsize=32768)
@@ -34,21 +34,43 @@ def contains(intervals, key):
     )
 
 
-def opening_day(scans, scan_index, revisions, revision_index, package, cutoff):
-    """Walk back through the consecutive moments on which coverage held."""
-    ecosystem = package[0]
+class PackageHistory:
+    def __init__(self, scans, package, cutoff):
+        self.versions = []
+        previous = None
+        for moment, packages in scans:
+            if moment[1] > cutoff:
+                continue
+            key = version_key(package[0], packages.get(package))
+            if key != previous:
+                self.versions.append((moment, key))
+                previous = key
+
+
+@lru_cache(maxsize=4096)
+def coverage_changes(history, intervals):
+    moments = []
+    covered = False
+    for moment, key in history.versions:
+        matches = contains(intervals, key)
+        if matches != covered:
+            moments.append(moment)
+            covered = matches
+    return moments
+
+
+def opening_day(history, day, revisions, revision_index):
+    """Walk backward across advisory revisions and their scan coverage."""
+    moment = day, inf
     while True:
-        scan_moment, packages = scans[scan_index]
         revision_moment, _, intervals = revisions[revision_index]
-        if scan_moment > revision_moment:
-            previous = scan_index - 1
-            while previous >= 0 and scans[previous][0][1] > cutoff:
-                previous -= 1
-            if previous < 0 or not contains(intervals, version_key(ecosystem, scans[previous][1].get(package))):
-                return scan_moment[0]
-            scan_index = previous
-        else:
-            previous = revision_index - 1
-            if previous < 0 or not contains(revisions[previous][2], version_key(ecosystem, packages.get(package))):
-                return revision_moment[0]
-            revision_index = previous
+        changes = coverage_changes(history, intervals)
+        index = bisect_right(changes, moment) - 1
+        if index % 2:
+            return moment[0]
+        if changes[index] > revision_moment:
+            return changes[index][0]
+        if revision_index == 0:
+            return revision_moment[0]
+        moment = revision_moment
+        revision_index -= 1
