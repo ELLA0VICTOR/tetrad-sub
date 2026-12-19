@@ -579,6 +579,51 @@ class _DependencyPlans:
             install.move(package, position)
             self.upgrades.append(_upgrade(install.name, package, self.books[package].texts[position]))
 
+    def proposals(self, install, risks, risk_order, independent_targets):
+        choices = []
+        for package, targets in install.closing.items():
+            running = install.running[package]
+            costs = risks[package]
+            if package in self.neighbors:
+                target = install.best_single(package, targets, risk_order[package])
+            else:
+                cached = independent_targets[package]
+                target = cached.get(targets)
+                if target is None:
+                    target = next(position for position, bit in risk_order[package] if targets & bit)
+                    cached[targets] = target
+            if target is not None:
+                gain = costs[running] - costs[target]
+                moves = ((package, target),)
+            elif costs[running] > 0:
+                bundle = install.smallest_set(package, targets, max_moves=3, max_states=48)
+                if not bundle:
+                    continue
+                gain = sum(risks[dep][install.running[dep]] - risks[dep][target]
+                           for dep, target in bundle.items() if dep in risks)
+                moves = tuple(sorted(bundle.items()))
+            else:
+                continue
+            if gain > 0:
+                choices.append((package, moves, gain))
+        return choices
+
+    def add_independent_group(self, package, target, names):
+        cost = self.cost(package, target)
+        if self.spent + cost > self.slots:
+            return
+        bit = 1 << target
+        version = self.books[package].texts[target]
+        for name in names:
+            install = self.installations[name]
+            # An independent package has one proposal per deployment and never joins a bundle.
+            install.changed[package] = install.current[package] = target
+            install.versions[package] = bit
+            self.upgrades.append(_upgrade(name, package, version))
+        self.spent += cost
+        if package[0] != "plain":
+            self.paid[package] |= bit
+
     def improve(self):
         """Prefer lower-risk targets and share their slots across eligible deployments."""
         self.index_closing_targets()
@@ -590,45 +635,41 @@ class _DependencyPlans:
 
         groups = defaultdict(dict)
         independent_targets = defaultdict(dict)
+        templates = {}
         for name, install in self.installations.items():
-            for package, targets in install.closing.items():
-                running = install.running[package]
-                costs = risks[package]
-                if package in self.neighbors:
-                    target = install.best_single(package, targets, risk_order[package])
-                else:
-                    choices = independent_targets[package]
-                    target = choices.get(targets)
-                    if target is None:
-                        target = next(position for position, bit in risk_order[package] if targets & bit)
-                        choices[targets] = target
-                if target is not None:
-                    gain = costs[running] - costs[target]
-                    group = ((package, target),), name if package[0] == "plain" else ""
-                elif costs[running] > 0:
-                    moves = install.smallest_set(package, targets, max_moves=3, max_states=48)
-                    if not moves:
-                        continue
-                    gain = sum(risks[dep][install.running[dep]] - risks[dep][target]
-                               for dep, target in moves.items() if dep in risks)
-                    group = tuple(sorted(moves.items())), name if package[0] == "plain" else ""
-                else:
-                    continue
-                if gain > 0:
-                    groups[group][name] = package, gain * self.horizon[name]
+            if not install.closing:
+                continue
+            # Proposals are made before any installation changes or slots are paid.
+            # Keep package iteration order for bundles proposed by overlapping exposures.
+            key = tuple(install.running.items()), tuple(install.closing.items())
+            template = templates.get(key)
+            if template is None:
+                choices = self.proposals(install, risks, risk_order, independent_targets)
+                template = templates[key] = choices, install.single_masks.copy()
+            else:
+                choices, failed_singles = template
+                install.single_masks.update(failed_singles)
+            horizon = self.horizon[name]
+            for package, moves, gain in choices:
+                group = moves, name if package[0] == "plain" else ""
+                groups[group][name] = package, gain * horizon
 
         ranking = sorted(groups, key=lambda group: (
             -sum(gain for _, gain in groups[group].values()) / len(group[0]), group))
         for key in ranking:
             group, _ = key
+            if len(group) == 1:
+                package, target = group[0]
+                if package not in self.neighbors:
+                    self.add_independent_group(package, target, groups[key])
+                    continue
             for name, (exposed, _) in groups[key].items():
                 install = self.installations[name]
                 if exposed in install.changed:
                     continue
                 if len(group) == 1:
                     package, target = group[0]
-                    if (self.spent + self.cost(package, target) <= self.slots
-                            and (package not in self.neighbors or install.permits_single(package, target))):
+                    if self.spent + self.cost(package, target) <= self.slots and install.permits_single(package, target):
                         self.add(install, {package: target})
                     continue
                 if any(package in install.changed and install.current[package] != target
