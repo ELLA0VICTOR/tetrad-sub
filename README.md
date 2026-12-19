@@ -18,7 +18,8 @@ The band accepted Stages 1 and 2. Stage 3 stopped before the band's acceptance r
 Start Docker, enter the stage folder, and follow its `RUN.md`. To verify the chain with the buildathon harness, run from the challenge checkout with its Python environment active.
 
 ```sh
-python -m harness run --track exposure --repo /absolute/path/to/tetrad-exposure --all --mode isolated --out /absolute/path/to/new-output-folder
+git clone https://github.com/ELLA0VICTOR/tetrad-sub /absolute/path/to/tetrad-sub
+python -m harness run --track exposure --repo /absolute/path/to/tetrad-sub --all --mode isolated --out /absolute/path/to/new-output-folder
 ```
 
 **Reuse and dependencies** The band started with an empty result repo apart from the mandates and wrote the service during the formal run. Stages 2 and 3 carry forward the previous formal stage. The Dockerfiles use `python:3.12-slim`, and the service uses Python's standard library and SQLite.
