@@ -26,6 +26,9 @@ import lib  # noqa: E402
 from lib import FEED, OPS, SCANNER, Api, check, team_tok  # noqa: E402
 
 BASE = sys.argv[1]
+# wren: upgrades of one package to one version share a slot, so plans get thousands of
+# upgrades across the spread fleet (pass "plain" to cap a plan at 1,000 upgrades)
+ECO = sys.argv[2] if len(sys.argv) > 2 else "wren"
 A = Api(BASE)
 U = urlparse(BASE)
 
@@ -56,13 +59,13 @@ def main():
     pk = [f"q{i:02d}" for i in range(100)]
     for p in pk:
         for v in range(1, 31):
-            A.post("/releases", {"package": p, "version": f"{v}.0.0", "day": 0}, FEED)
+            A.post("/releases", {"ecosystem": ECO, "package": p, "version": f"{v}.0.0", "day": 0}, FEED)
     for i in range(600):
         lo = rng.randint(1, 15)
-        A.post("/advisories", {"advisory_id": f"SA{i:03d}", "package": pk[i % 100],
+        A.post("/advisories", {"advisory_id": f"SA{i:03d}", "ecosystem": ECO, "package": pk[i % 100],
                                "ranges": [{"introduced": None, "fixed": f"{lo + rng.randint(5, 14)}.0.0"}],
                                "severity": rng.randint(0, 100), "likelihood": 10, "day": 0}, FEED)
-    bodies = [(d, {"day": 0, "packages": [{"package": p, "version": f"{rng.randint(1, 8)}.0.0"}
+    bodies = [(d, {"day": 0, "packages": [{"ecosystem": ECO, "package": p, "version": f"{rng.randint(1, 8)}.0.0"}
                                           for p in rng.sample(pk, 30)]}) for d, *_ in deps]
     with ThreadPoolExecutor(10) as ex:
         list(ex.map(lambda x: A.post(f"/deployments/{x[0]}/scans", x[1], SCANNER), bodies))
