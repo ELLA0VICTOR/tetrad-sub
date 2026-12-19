@@ -612,7 +612,7 @@ def sec_known():
           len(r.json["exposures"]) == 1 and r.json["has_more"] is True, r)
     r = A.get("/exposures?as_of=3&known=7&limit=1&after=dp1/A1")
     check("R18", "known with after", r.status == 200 and
-          [e["deployment_id"] for e in r.json["exposures"]] == ["dp2", "dp3"], r)
+          [e["deployment_id"] for e in r.json["exposures"]] == ["dp2"], r)
     r = A.get("/exposures?as_of=3&known=7&ecosystem=wren")
     check("R18", "known with ecosystem filter", r.status == 200 and r.json["exposures"] == [], r)
     expect("R18", "known on summary by a team -> 403", A.get("/summary?as_of=3&known=7",
@@ -907,10 +907,10 @@ def sec_fuzz():
         for step in range(40):
             # snapshot known reads before the first request with a higher day
             nd = hi + (rng.random() < 0.35) * rng.randint(1, 3)
-            if nd > hi:     # the service's view of day `hi`, kept before a later day starts
+            pending, before = {}, hi
+            if nd > hi:     # the service's view of day `hi`, kept if a later day starts now
                 for ad in range(max(0, hi - 4), hi + 1):
-                    known_snap[(ad, hi)] = (brief(f"&as_of={ad}", fields=FZ),
-                                            summ(f"as_of={ad}"))
+                    pending[(ad, hi)] = (brief(f"&as_of={ad}", fields=FZ), summ(f"as_of={ad}"))
             x = rng.random()
             if x < 0.45:
                 dep = rng.choice(deps)
@@ -968,6 +968,8 @@ def sec_fuzz():
                     must(accept(e["deployment_id"], e["advisory_id"], until, nd))
                     log.append((nd, "accept", (e["deployment_id"], e["advisory_id"]), until))
                     hi = nd
+            if hi > before:
+                known_snap.update(pending)
         model = MomentModel(log, crit)
         bad = 0
         for d in range(0, hi + 1):
