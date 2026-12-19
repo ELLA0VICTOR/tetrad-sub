@@ -79,14 +79,15 @@ def _lowest_index(mask):
 
 
 def _exposure_deadlines(exposures):
-    """Read logical exposure rows or the compact snapshot sent to a plan worker."""
+    """Read unaccepted exposure rows or the already-filtered worker snapshot."""
     if isinstance(exposures, dict):
         for deployment, deadlines in exposures.items():
             for advisory, deadline in deadlines.items():
                 yield deployment, advisory, deadline
     else:
         for row in exposures:
-            yield row["deployment_id"], row["advisory_id"], row["fix_by"]
+            if row.get("accepted_until") is None:
+                yield row["deployment_id"], row["advisory_id"], row["fix_by"]
 
 
 def _reference_choices(day, deadlines, available, running, criticalities):
@@ -221,67 +222,6 @@ def _projected_weight(advisory, day):
     return severity * factor * (7 + 2 * overdue_days)
 
 
-class _PackageRisk:
-    """Index closing targets by projected risk for every possible running version."""
-
-    def __init__(self, day, book, advisories):
-        count = len(book.keys)
-        costs, all_spans = _version_risks(day, book, advisories)
-        # Bit order is risk order, with newer versions first among equal risks.
-        ranked = sorted(range(count), key=lambda i: (costs[i], -i))
-        rank_bits = [0] * count
-        for rank, index in enumerate(ranked):
-            rank_bits[index] = 1 << rank
-        prefix = list(accumulate(rank_bits, int.__or__, initial=0))
-        all_releases = prefix[-1]
-        available = all_releases
-        if book.available != all_releases:
-            available = 0
-            for index, bit in enumerate(rank_bits):
-                if book.available & (1 << index):
-                    available |= bit
-
-        # Each affected span contributes this advisory's safe versions to all of its
-        # running versions. A segment tree applies those range updates in logarithmic time.
-        closers = [0] * (2 * count)
-        for spans in all_spans:
-            covered = 0
-            for start, end in spans:
-                covered |= prefix[end] ^ prefix[start]
-            safe = available & ~covered
-            if safe:
-                for start, end in spans:
-                    _add_closers(closers, count + start, count + end, safe)
-
-        for index in range(2, 2 * count):
-            closers[index] |= closers[index // 2]
-        self.targets = []
-        for running in range(count):
-            allowed = closers[count + running] & (all_releases ^ prefix[running + 1])
-            if allowed:
-                target = ranked[_lowest_index(allowed)]
-                self.targets.append((book.texts[target], costs[running] - costs[target]))
-            else:
-                self.targets.append(None)
-
-
-def _add_closers(tree, start, end, safe):
-    while start < end:
-        if start % 2:
-            tree[start] |= safe
-            start += 1
-        if end % 2:
-            end -= 1
-            tree[end] |= safe
-        start //= 2
-        end //= 2
-
-
-def _version_risks(day, book, advisories):
-    indexed = [(book.spans(advisory), advisory) for advisory in advisories]
-    return _risk_from_spans(day, len(book.keys), indexed), [spans for spans, _ in indexed]
-
-
 def _risk_from_spans(day, count, indexed):
     cost_changes = [0] * (count + 1)
     for spans, advisory in indexed:
@@ -290,62 +230,6 @@ def _risk_from_spans(day, count, indexed):
             cost_changes[start] += cost
             cost_changes[end] -= cost
     return list(accumulate(cost_changes))
-
-
-def _make_risk_plan(day, slots, deployments, releases, advisories, exposures, yanked, frozen):
-    if not slots or not exposures:
-        return []
-    eligible = _eligible(day, deployments, frozen)
-    if not eligible:
-        return []
-
-    by_package = defaultdict(list)
-    for advisory in advisories.values():
-        by_package[_package(advisory)].append(advisory)
-    indexes = {}
-    groups = defaultdict(list)
-    for deployment_id, deployment in eligible.items():
-        next_window = min((window - day) % 7 or 7 for window in deployment["windows"])
-        for package, installed in deployment["packages"].items():
-            index = indexes.get(package)
-            if index is None:
-                package_advisories = by_package.get(package)
-                if not package_advisories:
-                    continue
-                book = _Releases(package, releases[package], yanked)
-                index = indexes[package] = (book, _PackageRisk(day, book, package_advisories).targets)
-            book, targets = index
-            choice = targets[book.position(installed)]
-            if choice is None:
-                continue
-            target, base_gain = choice
-            gain = base_gain * deployment["criticality"]
-            # A longer wait until the next maintenance window makes this slot more valuable.
-            if gain > 0:
-                gain *= 3 + next_window
-            slot = (package, target, deployment_id if package[0] == "plain" else "")
-            groups[slot].append((deployment_id, gain))
-
-    # Each installation appears in one group. A selected non-plain slot can patch
-    # every profitable installation in its group without consuming another slot.
-    ranked = sorted(
-        groups, key=lambda slot: (
-            -sum(gain for _, gain in groups[slot] if gain > 0),
-            -max(gain for _, gain in groups[slot]),
-            slot,
-        )
-    )
-    take_all = len(ranked) < slots
-    upgrades = []
-    for slot in ranked[:slots]:
-        package, target, _ = slot
-        group = groups[slot]
-        installations = group if take_all else [(name, gain) for name, gain in group if gain >= 0]
-        if not installations:
-            # A closing upgrade may be required even when it raises projected risk.
-            installations = [min(group, key=lambda item: (-item[1], item[0]))]
-        upgrades.extend(_upgrade(name, package, target) for name, _ in sorted(installations))
-    return upgrades
 
 
 def _indices(mask):
@@ -369,6 +253,7 @@ class _Installation:
                       for package, position in self.running.items()}
         self.current = self.running.copy()
         self.versions = {package: 1 << position for package, position in self.running.items()}
+        self.closing = {}
         self.changed = {}
         self.single_masks = {}
         self.components = {}
@@ -385,9 +270,9 @@ class _Installation:
         if cached is not None:
             return cached
         targets = self.newer[package]
-        closing = self.context.closing.get(package)
+        closing = self.closing.get(package)
         if closing is not None:
-            targets &= closing[self.running[package]]
+            targets &= closing
         incoming = self.active.get(package)
         if incoming:
             for wanted in incoming.values():
@@ -619,9 +504,7 @@ class _DependencyPlans:
         self.criticalities = {name: row["criticality"] for name, row in eligible.items()}
         self.exposures = exposures
         self.safe = {}
-        self.spans = defaultdict(list)
         self.advisory_spans = defaultdict(list)
-        self.closing = {}
         for advisory, row in advisories.items():
             package = _package(row)
             book = self.books.get(package)
@@ -636,21 +519,48 @@ class _DependencyPlans:
                 exploited = row["exploited_day"]
                 weight = row["severity"] * (10 if exploited is not None and exploited <= day else 1)
                 self.safe[advisory] = package, targets, targets.bit_length() - 1, weight
-                self.spans[package].append((spans, targets))
+
+    def index_closing_targets(self):
+        if isinstance(self.exposures, dict):
+            exposures = self.exposures
+        else:
+            exposures = defaultdict(set)
+            for name, advisory, _ in _exposure_deadlines(self.exposures):
+                exposures[name].add(advisory)
+
+        by_advisory_set = {}
+        for name, install in self.installations.items():
+            advisory_ids = frozenset(exposures.get(name, ()))
+            masks = by_advisory_set.get(advisory_ids)
+            if masks is None:
+                masks = {}
+                for advisory in advisory_ids:
+                    closer = self.safe.get(advisory)
+                    if closer is not None:
+                        package, targets, _, _ = closer
+                        masks[package] = masks.get(package, 0) | targets
+                by_advisory_set[advisory_ids] = masks
+            install.closing = {package: newer for package, options in masks.items()
+                               if (newer := options & install.newer[package])}
 
     def ranked_exposures(self):
         self.rows = []
-        for name, advisory, deadline in _exposure_deadlines(self.exposures):
-            install = self.installations.get(name)
-            if install is None:
-                continue
-            closer = self.safe.get(advisory)
-            if closer is None:
-                continue
-            package, targets, latest, weight = closer
-            if package not in install.changed and install.running[package] < latest:
-                weight *= self.criticalities[name] * (5 if self.day > deadline else 1)
-                self.rows.append((-weight, name, advisory, package, targets))
+        if isinstance(self.exposures, dict):
+            exposures = self.exposures
+        else:
+            exposures = defaultdict(dict)
+            for name, advisory, deadline in _exposure_deadlines(self.exposures):
+                exposures[name][advisory] = deadline
+        for name, install in self.installations.items():
+            criticality = self.criticalities[name]
+            for advisory, deadline in exposures.get(name, {}).items():
+                closer = self.safe.get(advisory)
+                if closer is None:
+                    continue
+                package, targets, latest, weight = closer
+                if package not in install.changed and install.running[package] < latest:
+                    weight *= criticality * (5 if self.day > deadline else 1)
+                    self.rows.append((-weight, name, advisory, package, targets))
         self.rows.sort()
 
     def cost(self, package, position):
@@ -671,15 +581,7 @@ class _DependencyPlans:
 
     def improve(self):
         """Prefer lower-risk targets and share their slots across eligible deployments."""
-        for package, advisories in self.spans.items():
-            count = len(self.books[package].keys)
-            tree = [0] * (2 * count)
-            for spans, targets in advisories:
-                for start, end in spans:
-                    _add_closers(tree, count + start, count + end, targets)
-            for index in range(2, 2 * count):
-                tree[index] |= tree[index // 2]
-            self.closing[package] = tree[count:]
+        self.index_closing_targets()
         risks = {package: _risk_from_spans(self.day, len(self.books[package].keys), advisories)
                  for package, advisories in self.advisory_spans.items()}
         risk_order = {package: [(p, 1 << p) for p in sorted(range(len(costs) - 1),
@@ -687,16 +589,19 @@ class _DependencyPlans:
                       for package, costs in risks.items()}
 
         groups = defaultdict(dict)
+        independent_targets = defaultdict(dict)
         for name, install in self.installations.items():
-            for package, running in install.running.items():
-                options = self.closing.get(package)
-                if options is None:
-                    continue
-                targets = options[running] & install.newer[package]
-                if not targets:
-                    continue
+            for package, targets in install.closing.items():
+                running = install.running[package]
                 costs = risks[package]
-                target = install.best_single(package, targets, risk_order[package])
+                if package in self.neighbors:
+                    target = install.best_single(package, targets, risk_order[package])
+                else:
+                    choices = independent_targets[package]
+                    target = choices.get(targets)
+                    if target is None:
+                        target = next(position for position, bit in risk_order[package] if targets & bit)
+                        choices[targets] = target
                 if target is not None:
                     gain = costs[running] - costs[target]
                     group = ((package, target),), name if package[0] == "plain" else ""
@@ -722,7 +627,8 @@ class _DependencyPlans:
                     continue
                 if len(group) == 1:
                     package, target = group[0]
-                    if self.spent + self.cost(package, target) <= self.slots and install.permits_single(package, target):
+                    if (self.spent + self.cost(package, target) <= self.slots
+                            and (package not in self.neighbors or install.permits_single(package, target))):
                         self.add(install, {package: target})
                     continue
                 if any(package in install.changed and install.current[package] != target
@@ -744,6 +650,8 @@ class _DependencyPlans:
                 if package in install.changed:
                     continue
                 possible = self.affordable(package, targets, self.slots - self.spent)
+                if not possible:
+                    continue
                 single = possible & install.single_targets(package)
                 if single:
                     self.add(install, {package: _lowest_index(single)})
@@ -754,11 +662,8 @@ class _DependencyPlans:
 
         if full():
             return self.upgrades
-        if stop_when_full and not any(
-            package in self.closing and package not in install.changed
-            and self.closing[package][running] & install.newer[package]
-            for install in self.installations.values() for package, running in install.running.items()
-        ):
+        if stop_when_full and not any(install.closing.keys() - install.changed.keys()
+                                      for install in self.installations.values()):
             return self.upgrades
         self.ranked_exposures()
         by_install = defaultdict(lambda: defaultdict(list))
@@ -766,8 +671,11 @@ class _DependencyPlans:
             by_install[row[1]][row[3]].append(row)
 
         def pending(name):
+            install = self.installations[name]
+            budget = self.slots - self.spent
             return (rows for package, rows in by_install[name].items()
-                    if package not in self.installations[name].changed)
+                    if package not in install.changed
+                    and self.affordable(package, install.newer[package], budget))
 
         # If no package has a legal single target at the start of the walk,
         # no row in that walk can change a deployment.
@@ -811,11 +719,17 @@ class _DependencyPlans:
         return self.upgrades
 
 
+def _current_advisories(day, advisories):
+    return {key: advisory for key, advisory in advisories.items()
+            if advisory.get("withdrawn_day") is None or advisory["withdrawn_day"] > day}
+
+
 def make_reference_plan(day, slots, deployments, releases, advisories, exposures, *,
                         yanked=(), frozen=(), requirements=None):
-    """Walk the Stage 3 starting policy over singles and simultaneous upgrade sets."""
+    """Walk the stage 3 starting policy with accepted exposures left off the list."""
     if not slots or not exposures:
         return []
+    advisories = _current_advisories(day, advisories)
     if not requirements:
         return _independent_reference_plan(day, slots, deployments, releases, advisories, exposures,
                                            yanked=yanked, frozen=frozen)
@@ -831,9 +745,8 @@ def make_plan(day, slots, deployments, releases, advisories, exposures, *,
                                    yanked=yanked, frozen=frozen, requirements=requirements)
     if not slots or not exposures:
         return []
-    if requirements:
-        context = _DependencyPlans(day, slots, deployments, releases, advisories, exposures,
-                                   yanked, frozen, requirements)
-        context.improve()
-        return context.finish(stop_when_full=True)
-    return _make_risk_plan(day, slots, deployments, releases, advisories, exposures, yanked, frozen)
+    advisories = _current_advisories(day, advisories)
+    context = _DependencyPlans(day, slots, deployments, releases, advisories, exposures,
+                               yanked, frozen, requirements or {})
+    context.improve()
+    return context.finish(stop_when_full=True)

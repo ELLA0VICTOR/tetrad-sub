@@ -1,4 +1,4 @@
-"""Measure full-volume stage 3 plans using 50 concurrent HTTP clients on two CPUs."""
+"""Measure full-volume stage 4 plans using 50 concurrent HTTP clients on two CPUs."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -107,12 +107,12 @@ def measure(concentrated, waves, reference):
     affinity = os.sched_getaffinity(0)
     server_cpus = sorted(affinity)[-2:]
     cpus = ",".join(map(str, server_cpus))
-    with TemporaryDirectory(prefix="exposure-s3-http-") as storage:
+    with TemporaryDirectory(prefix="exposure-s4-http-") as storage:
         port = free_port()
         env = {**os.environ, "PORT": str(port), "EXPOSURE_STATE_PATH": f"{storage}/fleet.sqlite3",
                "EXPOSURE_PLANNER": "reference" if reference else "risk"}
         server = subprocess.Popen(["taskset", "-c", cpus, sys.executable, str(root / "server.py")],
-                                  cwd=root, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                  cwd=root, env=env, stdout=subprocess.DEVNULL)
         try:
             client_cpus = affinity.difference(server_cpus)
             if client_cpus:

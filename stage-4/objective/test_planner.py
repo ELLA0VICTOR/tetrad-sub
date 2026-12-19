@@ -90,6 +90,28 @@ def scenario(seed):
 
 
 class PlannerTest(unittest.TestCase):
+    def test_accepted_and_withdrawn_advisories_do_not_seed_upgrades(self):
+        active, accepted, withdrawn = (("wren", key) for key in ("active", "accepted", "withdrawn"))
+        releases = {package: ("1.0.0", "2.0.0") for package in (active, accepted, withdrawn)}
+        deployments = {"d1": {"criticality": 1, "windows": [0],
+                              "packages": dict.fromkeys(releases, "1.0.0")}}
+        advisories = {
+            name: {"ecosystem": ecosystem, "package": name, "published_day": 0,
+                   "exploited_day": 0, "likelihood": 1000,
+                   "severity": 1 if name == "active" else 100,
+                   "ranges": [{"introduced": None, "fixed": "2.0.0"}]}
+            for ecosystem, name in releases
+        }
+        advisories["withdrawn"]["withdrawn_day"] = 0
+        rows = [{"deployment_id": "d1", "advisory_id": name, "fix_by": 7,
+                 "accepted_until": 0 if name == "accepted" else None}
+                for name in ("active", "accepted")]
+        expected = [{"deployment_id": "d1", "ecosystem": "wren", "package": "active", "version": "2.0.0"}]
+        for planner in (make_reference_plan, make_plan):
+            with self.subTest(planner=planner.__name__):
+                self.assertEqual(planner(0, 3, deployments, releases, advisories, rows), expected)
+                self.assertEqual(planner(0, 3, deployments, releases, advisories, rows[1:]), [])
+
     def test_reference_matches_literal_policy(self):
         for seed in range(500):
             args, restrictions = scenario(seed)

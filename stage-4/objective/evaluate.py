@@ -1,4 +1,4 @@
-"""Replay supplied stage 3 quarters and time the pure planner at the documented limits."""
+"""Replay supplied stage 4 quarters and time the planner at the documented limits."""
 
 import argparse
 from concurrent.futures import ProcessPoolExecutor
@@ -9,18 +9,18 @@ from types import ModuleType, SimpleNamespace
 
 from planner import make_plan, make_reference_plan
 from versions import parse
-from world_3 import ECOSYSTEMS, PROFILES, World, bundle_releases, fix_by, largest, make_quarter
+from world_3 import bundle_releases
+from world_4 import ECOSYSTEMS, PROFILES, World, fix_by, largest, make_quarter
 
 
 class PlannerWorld(World):
     """Use the supplied simulator's event, plan validation and loss logic without HTTP."""
 
-    def __init__(self, quarter, planner, compare_planner=None):
+    def __init__(self, quarter, planner):
         self.requirements = {}
         self.latencies = []
         super().__init__(quarter, SimpleNamespace(reset=lambda _body: None))
         self.planner = planner
-        self.compare_planner = compare_planner
 
     def publish(self, events):
         for row in events["releases"]:
@@ -34,11 +34,8 @@ class PlannerWorld(World):
                 )
         super().publish(events)
 
-    def step(self):
-        # Only the live world state is needed for plan validation and the loss calculation.
-        return super(World, self).step()
-
     def send(self, path, _token, body, *_expected):
+        self.sequence += 1
         self.accepted = max(self.accepted, body["day"])
         if path != "/plans":
             return {}
@@ -51,14 +48,14 @@ class PlannerWorld(World):
                     for package, versions in self.releases.items()}
         advisories = {name: {**row, "published_day": row["day"]}
                       for name, row in self.advisories.items()}
-        exposures = [
-            {
-                **row, **self.named(row["package"]), "deployment_id": d, "advisory_id": a,
-                "version": self.reported[d][row["package"]],
-                "fix_by": fix_by(row["opened_day"], self.advisories[a]["severity"]),
+        self.check_snapshot()
+        exposures = {
+            deployment: {
+                advisory: self.due(advisory, row["opened_day"], self.day)
+                for advisory, row in state["held"].items() if self.owed(deployment, advisory)
             }
-            for d, open_rows in self.open.items() for a, row in open_rows.items()
-        ]
+            for deployment, state in self.live.items()
+        }
         yanked = {
             (*self.package(package), version)
             for package, versions in self.releases.items()
@@ -73,12 +70,12 @@ class PlannerWorld(World):
         upgrades = self.planner(self.day, body["slots"], deployments, releases, advisories,
                                 exposures, yanked=yanked, frozen=frozen, requirements=self.requirements)
         self.latencies.append((perf_counter() - started) * 1000)
-        if self.compare_planner is not None:
-            previous = self.compare_planner(self.day, body["slots"], deployments, releases,
-                                            advisories, exposures, yanked=yanked, frozen=frozen,
-                                            requirements=self.requirements)
-            assert upgrades == previous, f"plan differs from the prior revision on day {self.day}"
         return {"plan": {**body, "upgrades": upgrades}}
+
+    def check_snapshot(self):
+        for deployment, state in self.live.items():
+            assert state["running"] == self.reported[deployment], (self.day, deployment)
+            assert state["held"].keys() == self.open[deployment].keys(), (self.day, deployment)
 
     @staticmethod
     def package(key):
@@ -88,16 +85,8 @@ class PlannerWorld(World):
         """Reported exposure state comes from the simulator itself in offline mode."""
 
 
-def load_baseline(revision):
-    root = Path(__file__).resolve().parents[2]
-    code = check_output(["git", "-C", str(root), "show", f"{revision}:stage-3/planner.py"])
-    module = ModuleType("baseline_planner")
-    exec(compile(code, f"{revision}:stage-3/planner.py", "exec"), module.__dict__)
-    return module.make_plan
-
-
 def measure(case):
-    seed, profile, size, parity_revision = case
+    seed, profile, size = case
     if size == "full":
         dimensions = largest(profile)
     elif size == "dev":
@@ -106,9 +95,17 @@ def measure(case):
         dimensions = {}
     quarter = make_quarter(seed, profile=profile, **dimensions)
     reference = PlannerWorld(quarter, make_reference_plan)
-    compare_planner = load_baseline(parity_revision) if parity_revision else None
-    candidate = PlannerWorld(quarter, make_plan, compare_planner)
-    return seed, profile, reference.play().loss, candidate.play().loss, max(candidate.latencies)
+    candidate = PlannerWorld(quarter, make_plan)
+    return (seed, profile, reference.play().loss, candidate.play().loss,
+            max(reference.latencies), max(candidate.latencies))
+
+
+def load_baseline(revision):
+    root = Path(__file__).resolve().parents[2]
+    code = check_output(["git", "-C", str(root), "show", f"{revision}:stage-3/planner.py"])
+    module = ModuleType("baseline_planner")
+    exec(compile(code, f"{revision}:stage-3/planner.py", "exec"), module.__dict__)
+    return module.make_plan
 
 
 def verify_example():
@@ -204,6 +201,10 @@ def benchmark(runs):
     for concentrated in (False, True):
         args = stress_case(concentrated)
         requirements = stress_dependencies(args[3], concentrated)
+        deadlines = {deployment: {} for deployment in args[2]}
+        for row in args[-1]:
+            deadlines[row["deployment_id"]][row["advisory_id"]] = row["fix_by"]
+        args = (*args[:-1], deadlines)
         profile = "concentrated" if concentrated else "spread"
         for planner in (make_reference_plan, make_plan):
             durations = []
@@ -223,19 +224,16 @@ def main():
     parser.add_argument("--size", choices=("dev", "regular", "full"), default="regular")
     parser.add_argument("--benchmark", type=int, metavar="RUNS")
     parser.add_argument("--example", action="store_true")
-    parser.add_argument("--parity-revision", help="Require identical daily plans to this Git revision")
     args = parser.parse_args()
     if args.seeds:
-        print("seed     profile    reference    candidate  improvement   max plan ms", flush=True)
-        cases = [(seed, profile, args.size, args.parity_revision) for seed in args.seeds
+        print("seed      profile    reference    candidate  improvement  ref max ms  default max ms", flush=True)
+        cases = [(seed, profile, args.size) for seed in args.seeds
                  for profile in (args.profile or ["standard"])]
         with ProcessPoolExecutor(max_workers=args.jobs) as pool:
-            for seed, profile, reference, candidate, latency in pool.map(measure, cases):
+            for seed, profile, reference, candidate, ref_ms, default_ms in pool.map(measure, cases):
                 improvement = 100 * (reference - candidate) / reference if reference else 0
-                print(f"{seed:>4} {profile:>11} {reference:>12,} {candidate:>12,} "
-                      f"{improvement:>10.2f}% {latency:>12.2f}", flush=True)
-        if args.parity_revision:
-            print(f"Every daily plan matched {args.parity_revision}", flush=True)
+                print(f"{seed:>4} {profile:>12} {reference:>12,} {candidate:>12,} "
+                      f"{improvement:>10.2f}% {ref_ms:>11.2f} {default_ms:>15.2f}", flush=True)
     if args.benchmark:
         benchmark(args.benchmark)
     if args.example:
