@@ -38,6 +38,7 @@ class Fleet:
         self.deployment_history = {}
         self.scans = {}
         self.scan_views = OrderedDict()
+        self.scan_package_templates = OrderedDict()
         self.releases = {}
         self.requirements = {}
         self.dependency_cache = OrderedDict()
@@ -52,6 +53,8 @@ class Fleet:
         # Per deployment, map each open advisory to its opening day.
         self.exposures = {}
         self.deadlines = {}
+        self.planner_deadlines = {}
+        self.deadline_templates = OrderedDict()
         self.exposure_index = {}
         self.acceptances = {}
         self.active_acceptances = {}
@@ -180,6 +183,7 @@ class Fleet:
             old_severity = severity
         if opening == prior_opening and (opening is None or old_severity == severity):
             return
+        self.planner_deadlines.pop(deployment_id, None)
         accepted = advisory_id in self.active_acceptances.get(deployment_id, ())
         if prior_opening is not None:
             deadline = self.deadlines[deployment_id][advisory_id]
@@ -355,6 +359,10 @@ class Fleet:
         keys = {package: version_key(package[0], version) for package, version in packages.items()}
         if any(key not in self.releases.get(package, ()) for package, key in keys.items()):
             conflict("unknown_release", "Every scanned version must be released.")
+        template = tuple(packages.items())
+        packages = self.scan_package_templates.setdefault(template, packages)
+        if len(self.scan_package_templates) > 1024:
+            self.scan_package_templates.popitem(last=False)
         deployment = self.deployments[identifier]
         day = body["day"]
         scans = self.scans[identifier]
@@ -392,6 +400,8 @@ class Fleet:
                     self.deferred_corrections.setdefault(covered_day, []).append(correction)
                 else:
                     self.record_scan_correction(covered_day, *correction)
+        if not self.replaying:
+            self.planning_deadlines(identifier)
         return 200, {"deployment": self.deployment_view(identifier)}
 
     def accept(self, body, caller):
@@ -454,6 +464,20 @@ class Fleet:
         self.set_token(caller, token)
         return 200, {"token": {field: body[field], "day": body["day"]}}
 
+    def planning_deadlines(self, identifier):
+        deadlines = self.planner_deadlines.get(identifier)
+        if deadlines is None:
+            # Preserve insertion order and reuse equal, immutable planner inputs.
+            # Process-pool serialization sends a shared dictionary only once.
+            template = tuple(self.deadlines[identifier].items())
+            deadlines = self.deadline_templates.get(template)
+            if deadlines is None:
+                deadlines = self.deadline_templates.setdefault(template, dict(template))
+                if len(self.deadline_templates) > 256:
+                    self.deadline_templates.popitem(last=False)
+            self.planner_deadlines[identifier] = deadlines
+        return deadlines
+
     def planner_inputs(self, day, slots):
         frozen = {identifier for identifier in self.freezes if self.is_frozen(identifier, day)}
         deployments = {
@@ -462,10 +486,12 @@ class Fleet:
         }
         exposures = {}
         for identifier in deployments:
-            deadlines = self.deadlines[identifier].copy()
-            for advisory_id, until in self.active_acceptances.get(identifier, {}).items():
-                if until >= day:
-                    deadlines.pop(advisory_id, None)
+            deadlines = self.planning_deadlines(identifier)
+            if active := self.active_acceptances.get(identifier):
+                deadlines = deadlines.copy()
+                for advisory_id, until in active.items():
+                    if until >= day:
+                        deadlines.pop(advisory_id, None)
             if deadlines:
                 exposures[identifier] = deadlines
         if not exposures:
