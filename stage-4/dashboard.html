@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Exposure | Operations</title>
+  <style>
+    :root {
+      color-scheme: light;
+      font-family: system-ui, sans-serif;
+      color: #192c29;
+      background: #f0f4f1;
+      font-synthesis: none;
+    }
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    body { margin: 0; }
+    main { max-width: 76rem; margin: auto; padding: 3rem 1.5rem; }
+    h1, h2, p, dl, dd { margin: 0; }
+    h1 { font-size: clamp(2rem, 5vw, 3.5rem); letter-spacing: -.05em; }
+    h2 { font-size: 1.3rem; }
+    header, .table-heading {
+      display: flex;
+      justify-content: space-between;
+      align-items: end;
+      flex-wrap: wrap;
+      gap: 1rem;
+    }
+    form { display: flex; gap: .5rem; flex-wrap: wrap; align-items: end; }
+    label { display: grid; gap: .35rem; font-size: .85rem; font-weight: 650; }
+    input, select, button {
+      min-height: 2.6rem;
+      padding: .5rem .75rem;
+      border: 1px solid #a7b9b0;
+      border-radius: .4rem;
+      background: #fff;
+      color: inherit;
+      font: inherit;
+    }
+    input { width: min(20rem, 75vw); }
+    button { cursor: pointer; font-weight: 700; }
+    button:disabled { color: #60716d; cursor: default; }
+    button[type="submit"] { background: #195143; border-color: #195143; color: #fff; }
+    :focus-visible { outline: .15rem solid #087760; outline-offset: .15rem; }
+    #dashboard-error { margin-top: 1.25rem; color: #a1262b; }
+    .summary {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr));
+      gap: .75rem;
+      margin: 2rem 0;
+    }
+    .summary > div, .exposure-panel {
+      background: #fff;
+      border: 1px solid #d4ded8;
+      border-radius: .65rem;
+    }
+    .summary > div { padding: 1rem; }
+    dt { color: #425854; font-size: .85rem; }
+    dd { margin-top: .25rem; font-size: 1.9rem; font-weight: 750; font-variant-numeric: tabular-nums; }
+    .table-heading { padding: 1rem; }
+    .table-scroll { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; text-align: left; }
+    th, td { padding: .75rem 1rem; border-top: 1px solid #d4ded8; }
+    th { background: #f6f8f6; color: #425854; font-size: .85rem; }
+    td { overflow-wrap: anywhere; vertical-align: top; }
+    td.version { font-family: ui-monospace, monospace; }
+    [data-state="exploited"] { color: #a1262b; font-weight: 700; }
+    [data-state="overdue"] { color: #824409; font-weight: 700; }
+    #empty { padding: 1rem; border-top: 1px solid #d4ded8; }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>Fleet exposure</h1>
+      <form id="credentials">
+        <label for="token">Ops token
+          <input type="text" id="token" data-testid="dashboard-token" autocomplete="off" spellcheck="false">
+        </label>
+        <button type="submit" data-testid="dashboard-open">Open fleet</button>
+        <button type="button" id="refresh" data-testid="dashboard-refresh" disabled>Refresh</button>
+      </form>
+    </header>
+    <p id="dashboard-error" data-testid="dashboard-error" role="alert" hidden></p>
+
+    <div id="fleet" hidden>
+      <dl class="summary" aria-label="Fleet summary">
+        <div><dt>Day</dt><dd data-testid="summary-day"></dd></div>
+        <div><dt>Open exposures</dt><dd data-testid="summary-open-exposures"></dd></div>
+        <div><dt>Overdue</dt><dd data-testid="summary-overdue"></dd></div>
+        <div><dt>Exploited open</dt><dd data-testid="summary-exploited-open"></dd></div>
+        <div><dt>Risk</dt><dd data-testid="summary-risk"></dd></div>
+      </dl>
+      <section class="exposure-panel" aria-labelledby="exposures-title">
+        <div class="table-heading">
+          <h2 id="exposures-title">Open exposures</h2>
+          <label for="ecosystem">Ecosystem
+            <select id="ecosystem" data-testid="exposures-ecosystem">
+              <option value="">All ecosystems</option>
+              <option value="plain">plain</option>
+              <option value="wren">wren</option>
+              <option value="heron">heron</option>
+              <option value="crane">crane</option>
+            </select>
+          </label>
+        </div>
+        <div class="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Deployment</th><th scope="col">Advisory</th>
+                <th scope="col">Package</th><th scope="col">Version</th>
+                <th scope="col">Fix by day</th><th scope="col">State</th>
+              </tr>
+            </thead>
+            <tbody id="exposures" data-testid="exposures"></tbody>
+          </table>
+        </div>
+        <p id="empty" role="status" hidden>No open exposures.</p>
+      </section>
+    </div>
+  </main>
+  <script>
+    const fleet = document.getElementById('fleet');
+    const token = document.getElementById('token');
+    const refresh = document.getElementById('refresh');
+    const filter = document.getElementById('ecosystem');
+    const errorMessage = document.getElementById('dashboard-error');
+    const exposures = document.getElementById('exposures');
+    const empty = document.getElementById('empty');
+    const summaryFields = ['day', 'open_exposures', 'overdue', 'exploited_open', 'risk'];
+    let activeToken;
+    let requestNumber = 0;
+
+    async function read(path, bearer) {
+      const response = await fetch(path, {
+        headers: {Authorization: 'Bearer ' + bearer},
+        cache: 'no-store',
+      });
+      if (response.status === 401 || response.status === 403) {
+        throw new Error('Enter the current ops token to view the fleet.');
+      }
+      if (!response.ok) {
+        throw new Error('The fleet could not be loaded. Try again.');
+      }
+      return JSON.parse(await response.text(), (_key, value, context) =>
+        typeof value === 'number' && context ? context.source : value);
+    }
+
+    function exposureRow(exposure) {
+      const row = document.createElement('tr');
+      const id = 'exposure-' + exposure.deployment_id + '/' + exposure.advisory_id;
+      row.dataset.testid = id;
+      const state = exposure.exploited ? 'exploited' : exposure.overdue ? 'overdue' : 'open';
+      const cells = [
+        [null, exposure.deployment_id],
+        [null, exposure.advisory_id],
+        ['package', exposure.ecosystem + ' ' + exposure.package],
+        ['version', exposure.version],
+        ['due', exposure.fix_by],
+        ['state', state],
+      ];
+      for (const [name, value] of cells) {
+        const cell = row.insertCell();
+        cell.textContent = value;
+        if (name) cell.dataset.testid = id + '-' + name;
+        if (name === 'version') cell.className = 'version';
+        if (name === 'state') cell.dataset.state = state;
+      }
+      return row;
+    }
+
+    async function loadFleet(bearer) {
+      const request = ++requestNumber;
+      const query = new URLSearchParams({limit: '50'});
+      if (filter.value) query.set('ecosystem', filter.value);
+      fleet.setAttribute('aria-busy', 'true');
+      if (bearer !== activeToken) fleet.hidden = true;
+      errorMessage.hidden = true;
+      try {
+        const [summary, page] = await Promise.all([
+          read('/summary', bearer),
+          read('/exposures?' + query, bearer),
+        ]);
+        if (request !== requestNumber) return;
+        for (const field of summaryFields) {
+          document.querySelector('[data-testid="summary-' + field.replaceAll('_', '-') + '"]').textContent =
+            summary[field];
+        }
+        exposures.replaceChildren(...page.exposures.map(exposureRow));
+        empty.hidden = page.exposures.length > 0;
+        activeToken = bearer;
+        refresh.disabled = false;
+        fleet.hidden = false;
+      } catch (error) {
+        if (request !== requestNumber) return;
+        activeToken = undefined;
+        fleet.hidden = true;
+        exposures.replaceChildren();
+        errorMessage.textContent = error.message;
+        errorMessage.hidden = false;
+      } finally {
+        if (request === requestNumber) fleet.removeAttribute('aria-busy');
+      }
+    }
+
+    document.getElementById('credentials').addEventListener('submit', event => {
+      event.preventDefault();
+      loadFleet(token.value);
+    });
+    refresh.addEventListener('click', () => loadFleet(token.value));
+    filter.addEventListener('change', () => {
+      if (activeToken !== undefined) loadFleet(activeToken);
+    });
+  </script>
+</body>
+</html>
