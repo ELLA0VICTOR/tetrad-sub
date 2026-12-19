@@ -48,7 +48,7 @@
 | | |
 |---|---|
 | **Track** | Exposure (Starfield × BAND: Dark Factory) |
-| **Team** | Victor ([ELLA0VICTOR](https://github.com/ELLA0VICTOR)) |
+| **Team** | Tetrad |
 | **Stage reached** | 4. Event harness, isolated mode, on a fresh clone at `610f77b`: stages 1, 2, 3 and 4 pass (highest contiguous: 4) |
 | **Room time** | 5 h 13 m 58 s across four rooms |
 | **Model spend** | USD 64.58, estimated at the event's per-model rates |
