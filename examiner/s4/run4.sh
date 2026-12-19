@@ -100,6 +100,10 @@ cat "$OUT/loss4.txt"; grep -q broke "$OUT/loss4.txt" && fail=1
 ( source "$VENV" && python "$HERE/loss4.py" "$B" 8405:interrupted --largest ) > "$OUT/loss4-largest.txt" 2>&1
 cat "$OUT/loss4-largest.txt"; grep -q broke "$OUT/loss4-largest.txt" && fail=1
 
+step "R35 plan bursts: 50 same-key plans (fresh, replay), gzip/plain, mixed wave -- spread fleet"
+python3 "$HERE/planburst.py" "$B" > "$OUT/planburst.txt" 2>&1
+rc=$?; grep -E '^(PASS|FAIL)|burst|fleet' "$OUT/planburst.txt" | cut -c1-400; [ $rc -eq 0 ] || fail=1
+
 docker stats --no-stream --format 'mem {{.MemUsage}} cpu {{.CPUPerc}}' "$CID"
 docker logs "$CID" > "$OUT/container.log" 2>&1
 docker rm -f "$CID" >/dev/null
