@@ -18,6 +18,7 @@ STATIC_ROUTES = {
     ("POST", "/releases"): Route("release", ("feed",), writes=True),
     ("POST", "/yanks"): Route("yank", ("feed",), writes=True),
     ("POST", "/freezes"): Route("freeze", READERS, writes=True),
+    ("POST", "/acceptances"): Route("acceptance", READERS, writes=True),
     ("POST", "/advisories"): Route("advisory", ("feed",), writes=True),
     ("POST", "/tokens"): Route("token", ("ops",), writes=True),
     ("POST", "/plans"): Route("plan", ("ops",), writes=True),
@@ -26,6 +27,8 @@ STATIC_ROUTES = {
 }
 DYNAMIC_ROUTES = (
     ("POST", re.compile(r"/advisories/([^/]+)/exploited"), Route("exploit_flag", ("feed",), "advisory", True)),
+    ("POST", re.compile(r"/advisories/([^/]+)/amendments"), Route("amendment", ("feed",), "advisory", True)),
+    ("POST", re.compile(r"/advisories/([^/]+)/withdrawal"), Route("withdrawal", ("feed",), "advisory", True)),
     ("GET", re.compile(r"/advisories/([^/]+)"), Route("get_advisory", ("ops",), "advisory")),
     ("POST", re.compile(r"/deployments/([^/]+)/scans"), Route("scan", ("scanner",), "deployment", True)),
     ("POST", re.compile(r"/deployments/([^/]+)/changes"), Route("change", ("ops",), "deployment", True)),

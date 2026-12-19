@@ -147,7 +147,15 @@ def validate_requirements(ecosystem, package, requirements):
         validate_range(ecosystem, requirement["range"])
 
 
-def validate_operation(operation, body, *, legacy=False, dependencies=True):
+def validate_ranges(ecosystem, ranges):
+    array(ranges)
+    require(1 <= len(ranges) <= 10, "Expected one to ten advisory ranges.")
+    for interval in ranges:
+        validate_range(ecosystem, interval)
+
+
+def validate_operation(operation, body, *, legacy=False, dependencies=True, stage_four=True,
+                       advisory_ecosystem=None):
     ecosystem_field = () if legacy else ("ecosystem",)
     if operation in ("release", "yank"):
         release_requirements = ("requires",) if operation == "release" and dependencies and not legacy else ()
@@ -162,12 +170,27 @@ def validate_operation(operation, body, *, legacy=False, dependencies=True):
         ecosystem = validate_package(body)
         integer(body["severity"], 0, 100)
         integer(body["likelihood"], 0, 1000)
-        array(body["ranges"])
-        require(1 <= len(body["ranges"]) <= 10, "Expected one to ten advisory ranges.")
-        for interval in body["ranges"]:
-            validate_range(ecosystem, interval)
+        validate_ranges(ecosystem, body["ranges"])
     elif operation == "exploit_flag":
+        object_fields(body, ("day",), ("since",) if stage_four else ())
+        integer(body["day"], 0)
+        if "since" in body:
+            integer(body["since"], 0, body["day"])
+    elif operation == "amendment":
+        object_fields(body, ("day",), ("ranges", "severity"))
+        require(len(body) > 1, "Provide ranges or severity.")
+        if "ranges" in body:
+            validate_ranges(advisory_ecosystem, body["ranges"])
+        if "severity" in body:
+            integer(body["severity"], 0, 100)
+    elif operation == "withdrawal":
         object_fields(body, ("day",))
+    elif operation == "acceptance":
+        object_fields(body, ("day", "deployment_id", "advisory_id", "until"))
+        matching(body["deployment_id"], ID)
+        matching(body["advisory_id"], ID)
+        integer(body["day"], 0)
+        integer(body["until"], body["day"])
     elif operation == "scan":
         object_fields(body, ("day", "packages"))
         array(body["packages"])

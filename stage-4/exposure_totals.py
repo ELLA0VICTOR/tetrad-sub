@@ -46,18 +46,3 @@ class ExposureTotals:
             risk += (open_criticality + 4 * late_criticality) * advisory["severity"] * (10 if exploited else 1)
         return {"day": day, "open_exposures": count, "overdue": overdue,
                 "exploited_open": exploited_open, "risk": risk}
-
-    def history(self, start, stop, advisories):
-        """Summaries before the next write, at each point the overdue totals change."""
-        summary = self.summary(start, advisories)
-        yield summary
-        for deadline in sorted(day for day in self.by_deadline if day + 1 < stop):
-            if not self.by_deadline[deadline]:
-                continue
-            summary = {**summary, "day": deadline + 1}
-            for advisory_id, (count, criticality) in self.by_deadline[deadline].items():
-                advisory = advisories[advisory_id]
-                multiplier = 10 if advisory["exploited_day"] is not None else 1
-                summary["overdue"] += count
-                summary["risk"] += 4 * criticality * advisory["severity"] * multiplier
-            yield summary

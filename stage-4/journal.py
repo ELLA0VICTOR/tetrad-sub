@@ -16,8 +16,9 @@ from validation import (
 
 LEGACY_FORMAT = "exposure-stage-1-journal-v1"
 STAGE_TWO_FORMAT = "exposure-stage-2-journal-v1"
-FORMAT = "exposure-stage-3-journal-v1"
-FORMATS = (LEGACY_FORMAT, STAGE_TWO_FORMAT, FORMAT)
+STAGE_THREE_FORMAT = "exposure-stage-3-journal-v1"
+FORMAT = "exposure-stage-4-journal-v1"
+FORMATS = (LEGACY_FORMAT, STAGE_TWO_FORMAT, STAGE_THREE_FORMAT, FORMAT)
 LOGGER = logging.getLogger(__name__)
 
 
@@ -89,8 +90,13 @@ def replay_write(fleet, record, verify, source_format):
         require(isinstance(key, str) and 1 <= len(key) <= 200, "Invalid journal key.")
         require((caller, key) not in fleet.completed, "Repeated journal key.")
         require(not legacy or route.operation not in ("yank", "freeze"), "Invalid stage 1 operation.")
+        stage_four = source_format == FORMAT
+        require(stage_four or route.operation not in ("acceptance", "amendment", "withdrawal"),
+                "Invalid earlier stage operation.")
         fleet.check_resource(route.resource, identifier, caller)
-        validate_operation(route.operation, body, legacy=legacy, dependencies=source_format == FORMAT)
+        advisory = fleet.advisories.get(identifier)
+        validate_operation(route.operation, body, legacy=legacy, dependencies=source_format in FORMATS[2:],
+                           stage_four=stage_four, advisory_ecosystem=advisory and advisory["ecosystem"])
 
     saved_upgrades = None
     if route.operation == "plan" and status == 201:
@@ -103,8 +109,11 @@ def replay_write(fleet, record, verify, source_format):
     actual_status, payload = apply_write(fleet, route, identifier, body, caller, saved_upgrades)
     response = response_text.encode("ascii")
     if verify:
-        if source_format != FORMAT and route.operation == "release" and actual_status == 201:
+        if source_format in FORMATS[:2] and route.operation == "release" and actual_status == 201:
             payload["release"].pop("requires")
+        if source_format != FORMAT and "advisory" in payload:
+            payload = {"advisory": {key: value for key, value in payload["advisory"].items()
+                                    if key not in ("amended_day", "withdrawn_day")}}
         if legacy:
             payload = legacy_view(payload)
         require(actual_status == status and encode(payload) == response, "Inconsistent journal response.")
@@ -132,8 +141,10 @@ def restore(records, verify=False):
                 require(format_index >= latest_format, "Invalid journal format order.")
                 latest_format = format_index
             replay_write(fleet, record, verify, source_format)
-            if source_format != FORMAT:
+            if source_format in FORMATS[:2]:
                 fleet.history_floor = fleet.day
+            if source_format != FORMAT:
+                fleet.upgrade_floor = fleet.day
     return fleet
 
 
@@ -233,10 +244,12 @@ def import_document(raw):
             update_digest(digest, record)
         require(hmac.compare_digest(digest.hexdigest(), checksum), "Invalid state checksum.")
         if state_format != FORMAT:
+            earlier_formats = FORMATS[:FORMATS.index(state_format)]
+
             def old_record(record):
                 return isinstance(record, list) and (
                     len(record) == 7 or
-                    (state_format == STAGE_TWO_FORMAT and len(record) == 8 and record[7] == LEGACY_FORMAT)
+                    (len(record) == 8 and record[7] in earlier_formats)
                 )
 
             require(

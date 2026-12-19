@@ -175,7 +175,8 @@ class Service:
             return 200, fleet.read(route.operation, identifier, query, caller)
 
         body = read_json(raw)
-        validate_operation(route.operation, body)
+        advisory = fleet.advisories.get(identifier)
+        validate_operation(route.operation, body, advisory_ecosystem=advisory and advisory["ecosystem"])
         require(len(keys) == 1 and 1 <= len(keys[0]) <= 200, "A valid Idempotency-Key is required.")
         key = keys[0]
         body_identity = encode(body)
