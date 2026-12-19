@@ -1,24 +1,24 @@
 {
   "workspace": "/home/kolev/df",
-  "sessions": 12,
+  "sessions": 16,
   "models": {
     "claude-opus-5-5": {
-      "input": 888,
-      "cache_write": 1143768,
-      "cache_read": 55290362,
-      "output": 300548,
+      "input": 1372,
+      "cache_write": 1795956,
+      "cache_read": 89292309,
+      "output": 478683,
       "first": "2026-12-18T17:08:59.273Z",
-      "last": "2026-12-18T23:34:23.398Z",
-      "sessions": 6
+      "last": "2026-12-19T12:06:54.106Z",
+      "sessions": 8
     },
     "gpt-6.2-sol": {
-      "input": 1077354,
+      "input": 1586869,
       "cache_write": 0,
-      "cache_read": 123557990,
-      "output": 342897,
+      "cache_read": 198498419,
+      "output": 514258,
       "first": "2026-12-18T17:10:25.786Z",
-      "last": "2026-12-18T23:59:51.770Z",
-      "sessions": 6
+      "last": "2026-12-19T12:07:03.206Z",
+      "sessions": 8
     }
   }
 }
